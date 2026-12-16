@@ -1,0 +1,91 @@
+name: Sync BarReplay R2 Historical Data (1m Binary + 1h Context)
+
+on:
+  schedule:
+    # Runs automatically Monday-Friday at 22:15 UTC (shortly after NY 17:00 rollover)
+    - cron: '15 22 * * 1-5'
+  workflow_dispatch:
+    inputs:
+      symbols:
+        description: 'Comma-separated symbols (leave blank for all Admin Auto-Sync pairs)'
+        required: false
+        default: ''
+      years:
+        description: 'Year(s) to sync (e.g. 2026 or 2025-2026; blank = current year, or all R2 years in repair mode)'
+        required: false
+        default: ''
+      months:
+        description: 'Optional month(s) filter (e.g. 2026-12, 2026-10..2026-12, or XAUUSD:2026-12,US100:2026-03)'
+        required: false
+        default: ''
+      mode:
+        description: 'Sync mode: incremental (new candles), repair (fill missing weekdays), or backfill (rebuild)'
+        required: false
+        default: 'incremental'
+        type: choice
+        options:
+          - incremental
+          - repair
+          - backfill
+
+# Least-privilege permissions (safe for a dedicated public sync repo)
+permissions:
+  contents: read
+
+concurrency:
+  group: barreplay-r2-sync
+  cancel-in-progress: ${{ github.event_name == 'schedule' }}
+
+jobs:
+  sync-r2:
+    runs-on: ubuntu-latest
+    # Cap runtime so a stuck upstream never burns free-tier minutes
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            scripts/sync_r2_dukascopy.py
+          sparse-checkout-cone-mode: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install requests (fast, no pip self-upgrade)
+        run: python -m pip install --quiet --disable-pip-version-check --no-cache-dir requests
+
+      - name: Compute smart month window for daily scheduled runs
+        id: window
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            CUR_YM=$(date -u +%Y-%m)
+            DAY_NUM=$(date -u +%-d)
+            if [ "$DAY_NUM" -le 3 ]; then
+              PREV_YM=$(date -u -d "$(date -u +%Y-%m-01) -1 day" +%Y-%m)
+              echo "months=${PREV_YM},${CUR_YM}" >> "$GITHUB_OUTPUT"
+            else
+              echo "months=${CUR_YM}" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "months=${{ github.event.inputs.months }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run BarReplay v3.2 R2 Binary Sync (Dukascopy + Worker Proxy -> Binance crypto fallback)
+        env:
+          BARREPLAY_API_URL: ${{ secrets.BARREPLAY_API_URL || 'https://barreplay.online' }}
+          SYNC_SECRET: ${{ secrets.SYNC_SECRET }}
+          SYNC_SYMBOLS: ${{ github.event.inputs.symbols }}
+          SYNC_YEARS: ${{ github.event.inputs.years }}
+          SYNC_MONTHS: ${{ steps.window.outputs.months }}
+          SYNC_MODE: ${{ github.event.inputs.mode || 'incremental' }}
+          SYNC_SOURCE: ${{ github.event_name }}
+          SYNC_WORKERS: '3'
+          SYNC_RPS: '3.0'
+          SYNC_RETRIES: '6'
+          SYNC_DUKA_PROXY_FALLBACK: '1'
+        run: python -u scripts/sync_r2_dukascopy.py
