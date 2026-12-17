@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 """
-BarReplay V3.2.0 — Hardened Monthly Binary (.bin.gz) + Multi-Year 1h Context -> Cloudflare R2 Sync
+BarReplay V3.3.0 — Hardened Monthly Binary (.bin.gz) + Multi-Year 1h Context -> Cloudflare R2 Sync
+Updates in V3.3.0:
+- Automatic 1-month pre-lookback 1m chunk (SYNC_PRE_M1_MONTHS, default 1) before each symbol's earliest
+  synced year (e.g. syncing 2026 automatically ensures 2025-12 1m exists so January sessions always have
+  full 1m/5m/15m intraday context; zero overhead on daily scheduled runs and fast-skipped once cached)
+- Smart auto-repair range when SYNC_MODE=repair and SYNC_YEARS is blank: repairs from each symbol's
+  earliest stored R2 month to current month (never backfills unrelated earlier months of a pre-lookback year)
 Updates in V3.2.0:
 - Per-month targeting via SYNC_MONTHS (e.g. "2021-12", "2021-12,2024-07", "XAUUSD:2021-12", "XAUUSD:2021-10..2021-12")
 - Automatic /dukascopy proxy fallback (via BARREPLAY_API_URL) when direct Dukascopy hits Azure 503/timeouts
@@ -48,10 +54,14 @@ SYNC_SOURCE = (os.environ.get("SYNC_SOURCE") or "github_actions").strip()
 MAX_WORKERS = max(1, min(8, int(os.environ.get("SYNC_WORKERS") or "3")))
 REQUESTS_PER_SEC = max(0.5, min(8.0, float(os.environ.get("SYNC_RPS") or "3.0")))
 MAX_RETRIES = max(2, min(10, int(os.environ.get("SYNC_RETRIES") or "6")))
+PRE_M1_MONTHS = max(0, min(3, int(os.environ.get("SYNC_PRE_M1_MONTHS") or "1")))
 ALLOW_BINANCE_FX_FALLBACK = (os.environ.get("SYNC_ALLOW_BINANCE_FX_FALLBACK") or "").strip() == "1"
 USE_PROXY_FALLBACK = (os.environ.get("SYNC_DUKA_PROXY_FALLBACK") or "1").strip() != "0"
 
-USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+)
 
 DEFAULT_SYMBOLS = [
     "XAUUSD", "XAGUSD", "EURUSD", "GBPUSD", "AUDUSD", "NZDUSD",
@@ -62,78 +72,78 @@ DEFAULT_SYMBOLS = [
 # Symbol configuration: (duka_sym, duka_scale, digits, is_247, binance_sym, min_sane_px, max_sane_px)
 SYMBOL_SPECS: Dict[str, Tuple[str, float, int, bool, Optional[str], float, float]] = {
     # Metals & Commodities
-    "XAUUSD": ("XAUUSD",        1000.0,   2, False, "PAXGUSDT", 500.0,   25000.0),
-    "XAGUSD": ("XAGUSD",        1000.0,   3, False, None,       5.0,     500.0),
-    "USOIL":  ("LIGHTCMDUSD",   1000.0,   2, False, None,       10.0,    500.0),
-    "BRENT":  ("BRENTCMDUSD",   1000.0,   2, False, None,       10.0,    500.0),
-    "NATGAS": ("GASCMDUSD",     1000.0,   3, False, None,       0.5,     50.0),
-    "COPPER": ("COPPERCMDUSD",  1000.0,   4, False, None,       1.0,     30.0),
+    "XAUUSD": ("XAUUSD", 1000.0, 2, False, "PAXGUSDT", 500.0, 25000.0),
+    "XAGUSD": ("XAGUSD", 1000.0, 3, False, None, 5.0, 500.0),
+    "USOIL": ("LIGHTCMDUSD", 1000.0, 2, False, None, 10.0, 500.0),
+    "BRENT": ("BRENTCMDUSD", 1000.0, 2, False, None, 10.0, 500.0),
+    "NATGAS": ("GASCMDUSD", 1000.0, 3, False, None, 0.5, 50.0),
+    "COPPER": ("COPPERCMDUSD", 1000.0, 4, False, None, 1.0, 30.0),
     # Global Indices
-    "US30":   ("USA30IDXUSD",   1000.0,   1, False, None,       5000.0,  200000.0),
-    "US100":  ("USATECHIDXUSD", 1000.0,   1, False, None,       2000.0,  150000.0),
-    "US500":  ("USA500IDXUSD",  1000.0,   1, False, None,       1000.0,  50000.0),
-    "US2000": ("US2000IDXUSD",  1000.0,   1, False, None,       500.0,   20000.0),
-    "DE40":   ("DEUIDXEUR",     1000.0,   1, False, None,       5000.0,  100000.0),
-    "UK100":  ("GBRIDXGBP",     1000.0,   1, False, None,       3000.0,  50000.0),
-    "FR40":   ("FRAIDXEUR",     1000.0,   1, False, None,       2000.0,  30000.0),
-    "EU50":   ("EUSIDXEUR",     1000.0,   1, False, None,       1500.0,  25000.0),
-    "ES35":   ("ESPIDXEUR",     1000.0,   1, False, None,       3000.0,  40000.0),
-    "NL25":   ("NLDIDXEUR",     1000.0,   1, False, None,       200.0,   5000.0),
-    "CH20":   ("CHEIDXCHF",     1000.0,   1, False, None,       4000.0,  40000.0),
-    "JP225":  ("JPNIDXJPY",     1000.0,   1, False, None,       10000.0, 200000.0),
-    "HK50":   ("HKGIDXHKD",     1000.0,   1, False, None,       8000.0,  80000.0),
-    "AU200":  ("AUSIDXAUD",     1000.0,   1, False, None,       3000.0,  30000.0),
-    "DXY":    ("DOLLARIDXUSD",  1000.0,   3, False, None,       50.0,    200.0),
+    "US30": ("USA30IDXUSD", 1000.0, 1, False, None, 5000.0, 200000.0),
+    "US100": ("USATECHIDXUSD", 1000.0, 1, False, None, 2000.0, 150000.0),
+    "US500": ("USA500IDXUSD", 1000.0, 1, False, None, 1000.0, 50000.0),
+    "US2000": ("US2000IDXUSD", 1000.0, 1, False, None, 500.0, 20000.0),
+    "DE40": ("DEUIDXEUR", 1000.0, 1, False, None, 5000.0, 100000.0),
+    "UK100": ("GBRIDXGBP", 1000.0, 1, False, None, 3000.0, 50000.0),
+    "FR40": ("FRAIDXEUR", 1000.0, 1, False, None, 2000.0, 30000.0),
+    "EU50": ("EUSIDXEUR", 1000.0, 1, False, None, 1500.0, 25000.0),
+    "ES35": ("ESPIDXEUR", 1000.0, 1, False, None, 3000.0, 40000.0),
+    "NL25": ("NLDIDXEUR", 1000.0, 1, False, None, 200.0, 5000.0),
+    "CH20": ("CHEIDXCHF", 1000.0, 1, False, None, 4000.0, 40000.0),
+    "JP225": ("JPNIDXJPY", 1000.0, 1, False, None, 10000.0, 200000.0),
+    "HK50": ("HKGIDXHKD", 1000.0, 1, False, None, 8000.0, 80000.0),
+    "AU200": ("AUSIDXAUD", 1000.0, 1, False, None, 3000.0, 30000.0),
+    "DXY": ("DOLLARIDXUSD", 1000.0, 3, False, None, 50.0, 200.0),
     # Crypto 24/7
-    "BTCUSD": ("BTCUSD",        10.0,     1, True,  "BTCUSDT",  1000.0,  1000000.0),
-    "ETHUSD": ("ETHUSD",        10.0,     2, True,  "ETHUSDT",  50.0,    100000.0),
-    "SOLUSD": ("SOLUSD",        100.0,    2, True,  "SOLUSDT",  1.0,     10000.0),
-    "XRPUSD": ("XRPUSD",        10000.0,  4, True,  "XRPUSDT",  0.05,    100.0),
-    "BNBUSD": ("BNBUSD",        100.0,    2, True,  "BNBUSDT",  10.0,    20000.0),
-    "ADAUSD": ("ADAUSD",        10000.0,  4, True,  "ADAUSDT",  0.02,    50.0),
-    "LTCUSD": ("LTCUSD",        1000.0,   2, True,  "LTCUSDT",  5.0,     5000.0),
-    "BCHUSD": ("BCHUSD",        100.0,    2, True,  "BCHUSDT",  20.0,    20000.0),
-    "LINKUSD": ("LNKUSD",       1000.0,   3, True,  "LINKUSDT", 0.5,     1000.0),
-    "XLMUSD": ("XLMUSD",        10000.0,  4, True,  "XLMUSDT",  0.01,    50.0),
+    "BTCUSD": ("BTCUSD", 10.0, 1, True, "BTCUSDT", 1000.0, 1000000.0),
+    "ETHUSD": ("ETHUSD", 10.0, 2, True, "ETHUSDT", 50.0, 100000.0),
+    "SOLUSD": ("SOLUSD", 100.0, 2, True, "SOLUSDT", 1.0, 10000.0),
+    "XRPUSD": ("XRPUSD", 10000.0, 4, True, "XRPUSDT", 0.05, 100.0),
+    "BNBUSD": ("BNBUSD", 100.0, 2, True, "BNBUSDT", 10.0, 20000.0),
+    "ADAUSD": ("ADAUSD", 10000.0, 4, True, "ADAUSDT", 0.02, 50.0),
+    "LTCUSD": ("LTCUSD", 1000.0, 2, True, "LTCUSDT", 5.0, 5000.0),
+    "BCHUSD": ("BCHUSD", 1000.0, 2, True, "BCHUSDT", 20.0, 20000.0),
+    "LINKUSD": ("LNKUSD", 1000.0, 3, True, "LINKUSDT", 0.5, 1000.0),
+    "XLMUSD": ("XLMUSD", 10000.0, 4, True, "XLMUSDT", 0.01, 50.0),
     # Forex Majors & Crosses
-    "EURUSD": ("EURUSD",        100000.0, 5, False, "EURUSDT",  0.5,     2.5),
-    "GBPUSD": ("GBPUSD",        100000.0, 5, False, "GBPUSDT",  0.7,     2.5),
-    "AUDUSD": ("AUDUSD",        100000.0, 5, False, "AUDUSDT",  0.3,     1.8),
-    "NZDUSD": ("NZDUSD",        100000.0, 5, False, None,       0.3,     1.5),
-    "USDCAD": ("USDCAD",        100000.0, 5, False, None,       0.7,     2.2),
-    "USDCHF": ("USDCHF",        100000.0, 5, False, None,       0.5,     2.0),
-    "USDJPY": ("USDJPY",        1000.0,   3, False, None,       50.0,    300.0),
-    "EURGBP": ("EURGBP",        100000.0, 5, False, None,       0.5,     1.5),
-    "EURJPY": ("EURJPY",        1000.0,   3, False, None,       70.0,    300.0),
-    "EURCHF": ("EURCHF",        100000.0, 5, False, None,       0.7,     2.0),
-    "EURAUD": ("EURAUD",        100000.0, 5, False, None,       1.0,     2.5),
-    "EURNZD": ("EURNZD",        100000.0, 5, False, None,       1.0,     3.0),
-    "EURCAD": ("EURCAD",        100000.0, 5, False, None,       1.0,     2.5),
-    "GBPJPY": ("GBPJPY",        1000.0,   3, False, None,       90.0,    350.0),
-    "GBPCHF": ("GBPCHF",        100000.0, 5, False, None,       0.8,     2.5),
-    "GBPAUD": ("GBPAUD",        100000.0, 5, False, None,       1.1,     3.0),
-    "GBPNZD": ("GBPNZD",        100000.0, 5, False, None,       1.2,     3.5),
-    "GBPCAD": ("GBPCAD",        100000.0, 5, False, None,       1.1,     2.8),
-    "AUDJPY": ("AUDJPY",        1000.0,   3, False, None,       40.0,    200.0),
-    "AUDCAD": ("AUDCAD",        100000.0, 5, False, None,       0.5,     1.8),
-    "AUDCHF": ("AUDCHF",        100000.0, 5, False, None,       0.3,     1.5),
-    "AUDNZD": ("AUDNZD",        100000.0, 5, False, None,       0.8,     1.5),
-    "NZDJPY": ("NZDJPY",        1000.0,   3, False, None,       40.0,    200.0),
-    "NZDCAD": ("NZDCAD",        100000.0, 5, False, None,       0.5,     1.5),
-    "NZDCHF": ("NZDCHF",        100000.0, 5, False, None,       0.3,     1.3),
-    "CADJPY": ("CADJPY",        1000.0,   3, False, None,       50.0,    200.0),
-    "CADCHF": ("CADCHF",        100000.0, 5, False, None,       0.4,     1.5),
-    "CHFJPY": ("CHFJPY",        1000.0,   3, False, None,       70.0,    300.0),
+    "EURUSD": ("EURUSD", 100000.0, 5, False, "EURUSDT", 0.5, 2.5),
+    "GBPUSD": ("GBPUSD", 100000.0, 5, False, "GBPUSDT", 0.7, 2.5),
+    "AUDUSD": ("AUDUSD", 100000.0, 5, False, "AUDUSDT", 0.3, 1.8),
+    "NZDUSD": ("NZDUSD", 100000.0, 5, False, None, 0.3, 1.5),
+    "USDCAD": ("USDCAD", 100000.0, 5, False, None, 0.7, 2.2),
+    "USDCHF": ("USDCHF", 100000.0, 5, False, None, 0.5, 2.0),
+    "USDJPY": ("USDJPY", 1000.0, 3, False, None, 50.0, 300.0),
+    "EURGBP": ("EURGBP", 100000.0, 5, False, None, 0.5, 1.5),
+    "EURJPY": ("EURJPY", 1000.0, 3, False, None, 70.0, 300.0),
+    "EURCHF": ("EURCHF", 100000.0, 5, False, None, 0.7, 2.0),
+    "EURAUD": ("EURAUD", 100000.0, 5, False, None, 1.0, 2.5),
+    "EURNZD": ("EURNZD", 100000.0, 5, False, None, 1.0, 3.0),
+    "EURCAD": ("EURCAD", 100000.0, 5, False, None, 1.0, 2.5),
+    "GBPJPY": ("GBPJPY", 1000.0, 3, False, None, 90.0, 350.0),
+    "GBPCHF": ("GBPCHF", 100000.0, 5, False, None, 0.8, 2.5),
+    "GBPAUD": ("GBPAUD", 100000.0, 5, False, None, 1.1, 3.0),
+    "GBPNZD": ("GBPNZD", 100000.0, 5, False, None, 1.2, 3.5),
+    "GBPCAD": ("GBPCAD", 100000.0, 5, False, None, 1.1, 2.8),
+    "AUDJPY": ("AUDJPY", 1000.0, 3, False, None, 40.0, 200.0),
+    "AUDCAD": ("AUDCAD", 100000.0, 5, False, None, 0.5, 1.8),
+    "AUDCHF": ("AUDCHF", 100000.0, 5, False, None, 0.3, 1.5),
+    "AUDNZD": ("AUDNZD", 100000.0, 5, False, None, 0.8, 1.5),
+    "NZDJPY": ("NZDJPY", 1000.0, 3, False, None, 40.0, 200.0),
+    "NZDCAD": ("NZDCAD", 100000.0, 5, False, None, 0.5, 1.5),
+    "NZDCHF": ("NZDCHF", 100000.0, 5, False, None, 0.3, 1.3),
+    "CADJPY": ("CADJPY", 1000.0, 3, False, None, 50.0, 200.0),
+    "CADCHF": ("CADCHF", 100000.0, 5, False, None, 0.4, 1.5),
+    "CHFJPY": ("CHFJPY", 1000.0, 3, False, None, 70.0, 300.0),
     # US Equities / ETFs
-    "AAPL":   ("AAPLUSUSD",     1000.0,   2, False, None,       20.0,    2000.0),
-    "NVDA":   ("NVDAUSUSD",     1000.0,   2, False, None,       5.0,     3000.0),
-    "TSLA":   ("TSLAUSUSD",     1000.0,   2, False, None,       10.0,    3000.0),
-    "MSFT":   ("MSFTUSUSD",     1000.0,   2, False, None,       20.0,    2000.0),
-    "AMZN":   ("AMZNUSUSD",     1000.0,   2, False, None,       20.0,    2000.0),
-    "META":   ("METAUSUSD",     1000.0,   2, False, None,       20.0,    3000.0),
-    "GOOGL":  ("GOOGLUSUSD",    1000.0,   2, False, None,       20.0,    2000.0),
-    "SPY":    ("SPYUSUSD",      1000.0,   2, False, None,       100.0,   2000.0),
-    "QQQ":    ("QQQUSUSD",      1000.0,   2, False, None,       100.0,   2000.0),
+    "AAPL": ("AAPLUSUSD", 1000.0, 2, False, None, 20.0, 2000.0),
+    "NVDA": ("NVDAUSUSD", 1000.0, 2, False, None, 5.0, 3000.0),
+    "TSLA": ("TSLAUSUSD", 1000.0, 2, False, None, 10.0, 3000.0),
+    "MSFT": ("MSFTUSUSD", 1000.0, 2, False, None, 20.0, 2000.0),
+    "AMZN": ("AMZNUSUSD", 1000.0, 2, False, None, 20.0, 2000.0),
+    "META": ("METAUSUSD", 1000.0, 2, False, None, 20.0, 3000.0),
+    "GOOGL": ("GOOGLUSUSD", 1000.0, 2, False, None, 20.0, 2000.0),
+    "SPY": ("SPYUSUSD", 1000.0, 2, False, None, 100.0, 2000.0),
+    "QQQ": ("QQQUSUSD", 1000.0, 2, False, None, 100.0, 2000.0),
 }
 
 US_EQUITIES = {"AAPL", "NVDA", "TSLA", "MSFT", "AMZN", "META", "GOOGL", "SPY", "QQQ"}
@@ -247,8 +257,8 @@ def nth_sunday_utc(year: int, month: int, nth: int, hour_utc: int) -> int:
 def get_ny_offset_sec(utc_sec: int) -> int:
     dt = datetime.datetime.fromtimestamp(utc_sec, tz=datetime.timezone.utc)
     y = dt.year
-    dst_start = nth_sunday_utc(y, 3, 2, 7)   # 2nd Sunday in March, 07:00 UTC
-    dst_end = nth_sunday_utc(y, 11, 1, 6)    # 1st Sunday in November, 06:00 UTC
+    dst_start = nth_sunday_utc(y, 3, 2, 7)  # 2nd Sunday in March, 07:00 UTC
+    dst_end = nth_sunday_utc(y, 11, 1, 6)   # 1st Sunday in November, 06:00 UTC
     return -4 * 3600 if dst_start <= utc_sec < dst_end else -5 * 3600
 
 
@@ -389,9 +399,9 @@ def parse_months_input(
 ) -> Tuple[Set[Tuple[Optional[str], int]], List[str]]:
     """
     Parses SYNC_MONTHS tokens such as:
-      - "2021-12" or "202112" (all target symbols)
-      - "2021-10..2021-12" (month range for all target symbols)
-      - "XAUUSD:2021-12" or "XAUUSD:2021-10..2021-12" (pair-specific)
+    - "2021-12" or "202112" (all target symbols)
+    - "2021-10..2021-12" (month range for all target symbols)
+    - "XAUUSD:2021-12" or "XAUUSD:2021-10..2021-12" (pair-specific)
     Returns (target_set, explicit_symbols_in_order).
     """
     txt = (raw or "").strip()
@@ -412,7 +422,7 @@ def parse_months_input(
                 sym_prefix = clean_sym
                 if clean_sym not in explicit_syms:
                     explicit_syms.append(clean_sym)
-                spec = right.strip()
+            spec = right.strip()
 
         if ".." in spec:
             a_str, b_str = spec.split("..", 1)
@@ -432,7 +442,7 @@ def parse_months_input(
 
 # --- BRB1 Gzipped Binary Codec (Matches auth.js unpackBrb1Bars Exactly) ---
 # Header (16 bytes LE): <4sBBHII = ("BRB1", version=1, digits, flags[0=M1,1=H1], scale, count)
-# Record (24 bytes LE): <6I      = (time_utc, open*scale, high*scale, low*scale, close*scale, volume)
+# Record (24 bytes LE): <6I = (time_utc, open*scale, high*scale, low*scale, close*scale, volume)
 def pack_brb1_gz(bars: BarMap, digits: int, is_h1: bool = False) -> Tuple[bytes, int, int, int]:
     sorted_ts = sorted(bars.keys())
     if not sorted_ts:
@@ -711,7 +721,7 @@ def _fetch_dukascopy_bi5_url(
                 time.sleep(backoff)
 
     if log_failure:
-        print(f"     [duka-fail] {label}: {last_err} (after {attempts} attempts)", file=sys.stderr)
+        print(f"  [duka-fail] {label}: {last_err} (after {attempts} attempts)", file=sys.stderr)
     return [], False, last_err
 
 
@@ -742,9 +752,9 @@ def fetch_dukascopy_day(
         proxy_url, base_ts, scale, min_px, max_px, limiter, label=f"{label} [proxy]", max_attempts=2, log_failure=False
     )
     if p_ok:
-        print(f"     [proxy-ok] {label}: recovered via {API_BASE}/dukascopy ({len(p_rows)} bars)")
+        print(f"  [proxy-ok] {label}: recovered via {API_BASE}/dukascopy ({len(p_rows)} bars)")
         return p_rows, True, ""
-    print(f"     [duka-fail] {label}: direct={err}; proxy={p_err}", file=sys.stderr)
+    print(f"  [duka-fail] {label}: direct={err}; proxy={p_err}", file=sys.stderr)
     return [], False, f"{err} (proxy: {p_err})"
 
 
@@ -775,9 +785,9 @@ def fetch_dukascopy_h1_month(
         proxy_url, base_ts, scale, min_px, max_px, limiter, label=f"{label} [proxy]", max_attempts=2, log_failure=False
     )
     if p_ok:
-        print(f"     [proxy-ok] {label}: recovered via {API_BASE}/dukascopy ({len(p_rows)} bars)")
+        print(f"  [proxy-ok] {label}: recovered via {API_BASE}/dukascopy ({len(p_rows)} bars)")
         return p_rows, True, ""
-    print(f"     [duka-fail] {label}: direct={err}; proxy={p_err}", file=sys.stderr)
+    print(f"  [duka-fail] {label}: direct={err}; proxy={p_err}", file=sys.stderr)
     return [], False, f"{err} (proxy: {p_err})"
 
 
@@ -1051,6 +1061,71 @@ def find_missing_h1_months(
     return missing
 
 
+def build_symbol_month_plan(
+    sym: str,
+    mode: str,
+    years: List[int],
+    has_explicit_years: bool,
+    has_month_filter: bool,
+    target_months: Set[Tuple[Optional[str], int]],
+    existing_bin: Dict[Tuple[str, int], dict],
+    today_utc: datetime.date,
+    pre_m1_count: int,
+) -> Tuple[List[Tuple[int, int]], int]:
+    """
+    Builds the ordered list of (year, month) chunks to sync for `sym`, plus the anchor earliest year for H1 context.
+    - When `has_month_filter` is True (e.g. daily cron or explicit SYNC_MONTHS): strictly honors those months.
+    - When `mode == "repair"` with blank SYNC_YEARS & blank SYNC_MONTHS: repairs continuously from the symbol's
+      earliest stored R2 month up to today_utc (plus 1 pre-lookback month if earliest stored month is Jan).
+    - Otherwise (incremental/backfill/explicit years): syncs all months of `years` AND automatically prepends
+      `pre_m1_count` prior month(s) before `min(years)-01` (e.g. 2025-12 for a 2026 sync) so lower timeframes
+      always have >= 14 days of intraday lookback right from Jan 1.
+    """
+    cur_ym_tuple = (today_utc.year, today_utc.month)
+    cur_ym = today_utc.year * 100 + today_utc.month
+
+    if has_month_filter:
+        selected = sorted(
+            (ym_v // 100, ym_v % 100)
+            for (s, ym_v) in target_months
+            if (s is None or s == sym) and 200301 <= ym_v <= cur_ym
+        )
+        anchor_year = min((y for y, _m in selected), default=min(years))
+        return selected, anchor_year
+
+    if mode == "repair" and not has_explicit_years:
+        stored_yms = sorted(
+            ym_k
+            for (s_k, ym_k) in existing_bin.keys()
+            if s_k == sym and 200301 <= ym_k <= cur_ym
+        )
+        if stored_yms:
+            earliest_ym = stored_yms[0]
+            ey, em = earliest_ym // 100, earliest_ym % 100
+            plan_set: Set[Tuple[int, int]] = set()
+            # If the pair currently starts in January without a prior December pre-lookback chunk, include it too
+            if pre_m1_count > 0 and em == 1:
+                for py, pm in prev_months(ey, 1, pre_m1_count):
+                    plan_set.add((py, pm))
+            for ym_v in _expand_ym_range(earliest_ym, cur_ym):
+                plan_set.add((ym_v // 100, ym_v % 100))
+            return sorted(plan_set), ey
+
+    plan_set = set()
+    anchor_year = min(years)
+    if pre_m1_count > 0:
+        for py, pm in prev_months(anchor_year, 1, pre_m1_count):
+            if (py, pm) <= cur_ym_tuple:
+                plan_set.add((py, pm))
+
+    for yr in years:
+        max_mo = today_utc.month if yr == today_utc.year else 12
+        for mo in range(1, max_mo + 1):
+            plan_set.add((yr, mo))
+
+    return sorted(plan_set), anchor_year
+
+
 def main() -> int:
     if not SYNC_SECRET:
         print("ERROR: SYNC_SECRET environment variable is missing.", file=sys.stderr)
@@ -1070,9 +1145,9 @@ def main() -> int:
     limiter = RateLimiter(REQUESTS_PER_SEC)
 
     print(
-        f"[BarReplay v3.2.0 R2 Binary Sync] Starting mode={mode}, workers={MAX_WORKERS}, "
-        f"rps={REQUESTS_PER_SEC}, retries={MAX_RETRIES}, proxy_fallback={USE_PROXY_FALLBACK} "
-        f"against {API_BASE} at {now_utc.isoformat()}"
+        f"[BarReplay v3.3.0 R2 Binary Sync] Starting mode={mode}, workers={MAX_WORKERS}, "
+        f"rps={REQUESTS_PER_SEC}, retries={MAX_RETRIES}, pre_m1_months={PRE_M1_MONTHS}, "
+        f"proxy_fallback={USE_PROXY_FALLBACK} against {API_BASE} at {now_utc.isoformat()}"
     )
     cfg = api_get_config(api_http)
 
@@ -1113,6 +1188,7 @@ def main() -> int:
         elif 2000 <= yr_k <= 2099:
             existing_legacy_csv[(sym_k, yr_k)] = ds
 
+    has_explicit_years = bool(INPUT_YEARS)
     if INPUT_YEARS:
         years = parse_years_input(INPUT_YEARS, now_utc)
         if has_month_filter:
@@ -1140,6 +1216,8 @@ def main() -> int:
             for (s, ym_v) in target_months
         )
         print(f"Target month(s) filter ({len(pretty_m)}): {', '.join(pretty_m)}")
+    elif PRE_M1_MONTHS > 0:
+        print(f"Auto pre-lookback 1m buffer: +{PRE_M1_MONTHS} prior month(s) before earliest year")
 
     updated_count = 0
     skipped_count = 0
@@ -1149,241 +1227,247 @@ def main() -> int:
     for sym in symbols:
         _duka_sym, _scale, digits, is_247, binance_sym, _mn, _mx = get_symbol_spec(sym)
         sym_h1_additions: BarMap = {}
-        sym_earliest_year = min(years)
         sym_had_any_month_ok = False
+        years_with_binary: Set[int] = set()
 
-        for yr in years:
-            max_mo = today_utc.month if yr == today_utc.year else 12
-            year_has_binary = False
+        month_plan, sym_earliest_year = build_symbol_month_plan(
+            sym=sym,
+            mode=mode,
+            years=years,
+            has_explicit_years=has_explicit_years,
+            has_month_filter=has_month_filter,
+            target_months=target_months,
+            existing_bin=existing_bin,
+            today_utc=today_utc,
+            pre_m1_count=PRE_M1_MONTHS,
+        )
 
-            for mo in range(1, max_mo + 1):
-                ym = yr * 100 + mo
-                if has_month_filter:
-                    if (sym, ym) not in target_months and (None, ym) not in target_months:
-                        continue
+        for yr, mo in month_plan:
+            ym = yr * 100 + mo
+            last_day = calendar.monthrange(yr, mo)[1]
+            mo_start_date = datetime.date(yr, mo, 1)
+            mo_end_date = min(datetime.date(yr, mo, last_day), today_utc)
+            if mo_end_date < mo_start_date:
+                continue
 
-                last_day = calendar.monthrange(yr, mo)[1]
-                mo_start_date = datetime.date(yr, mo, 1)
-                mo_end_date = min(datetime.date(yr, mo, last_day), today_utc)
-                if mo_end_date < mo_start_date:
+            mo_start_ts = int(datetime.datetime(yr, mo, 1, 0, 0, 0, tzinfo=datetime.timezone.utc).timestamp())
+            mo_end_ts = min(
+                int(datetime.datetime(yr, mo, last_day, 23, 59, 59, tzinfo=datetime.timezone.utc).timestamp()),
+                int(now_utc.timestamp()),
+            )
+
+            ex_ds = existing_bin.get((sym, ym))
+            is_past_closed_month = ym < cur_ym
+            min_expected = expected_min_bars_for_month(sym, yr, mo, mo_end_date, is_247)
+
+            # Incremental fast-skip: bypassed when month is explicitly targeted via SYNC_MONTHS
+            if mode == "incremental" and is_past_closed_month and ex_ds and not has_month_filter:
+                ex_start = int(ex_ds.get("start_sec") or 0)
+                ex_end = int(ex_ds.get("end_sec") or 0)
+                ex_bars = int(ex_ds.get("bar_count") or 0)
+                if (
+                    ex_bars >= min_expected
+                    and ex_start <= (mo_start_ts + 4 * 86400)
+                    and ex_end >= (mo_end_ts - 4 * 86400)
+                ):
+                    skipped_count += 1
+                    years_with_binary.add(yr)
+                    sym_had_any_month_ok = True
                     continue
 
-                mo_start_ts = int(datetime.datetime(yr, mo, 1, 0, 0, 0, tzinfo=datetime.timezone.utc).timestamp())
-                mo_end_ts = min(
-                    int(datetime.datetime(yr, mo, last_day, 23, 59, 59, tzinfo=datetime.timezone.utc).timestamp()),
-                    int(now_utc.timestamp()),
-                )
-
-                ex_ds = existing_bin.get((sym, ym))
-                is_past_closed_month = ym < cur_ym
-                min_expected = expected_min_bars_for_month(sym, yr, mo, mo_end_date, is_247)
-
-                # Incremental fast-skip: bypassed when month is explicitly targeted via SYNC_MONTHS
-                if mode == "incremental" and is_past_closed_month and ex_ds and not has_month_filter:
-                    ex_start = int(ex_ds.get("start_sec") or 0)
-                    ex_end = int(ex_ds.get("end_sec") or 0)
-                    ex_bars = int(ex_ds.get("bar_count") or 0)
-                    if (
-                        ex_bars >= min_expected
-                        and ex_start <= (mo_start_ts + 4 * 86400)
-                        and ex_end >= (mo_end_ts - 4 * 86400)
-                    ):
-                        skipped_count += 1
-                        year_has_binary = True
-                        sym_had_any_month_ok = True
-                        continue
-
-                # Repair fast-skip: for indices/equities with bank holidays, skip closed months above threshold.
-                # For Forex/Metals (and targeted runs), inspect R2 chunk directly so even 1 missing weekday is caught.
-                is_equity_or_regional = (sym.upper() in US_EQUITIES or sym.upper() in REGIONAL_INDICES)
-                if mode == "repair" and is_past_closed_month and ex_ds and is_equity_or_regional and not INPUT_SYMBOLS and not has_month_filter:
-                    ex_start = int(ex_ds.get("start_sec") or 0)
-                    ex_end = int(ex_ds.get("end_sec") or 0)
-                    ex_bars = int(ex_ds.get("bar_count") or 0)
-                    if (
-                        ex_bars >= min_expected
-                        and ex_start <= (mo_start_ts + 4 * 86400)
-                        and ex_end >= (mo_end_ts - 4 * 86400)
-                    ):
-                        skipped_count += 1
-                        year_has_binary = True
-                        sym_had_any_month_ok = True
-                        continue
-
-                try:
-                    existing_bars: BarMap = {}
-                    prev_count = 0
-                    prev_end_sec = 0
-
-                    if ex_ds and ex_ds.get("id"):
-                        raw_prev = api_download_bytes(api_http, str(ex_ds["id"]))
-                        if raw_prev:
-                            existing_bars = unpack_brb1_gz(raw_prev, is_247=is_247)
-                            prev_count = len(existing_bars)
-                            if existing_bars:
-                                prev_end_sec = max(existing_bars.keys())
-
-                    all_mo_days = [
-                        d for d in iter_days(mo_start_date, mo_end_date)
-                        if is_247 or d.weekday() != 5
-                    ]
-
-                    if mode == "backfill" or not existing_bars:
-                        days_to_fetch = all_mo_days
-                    else:
-                        present_days = get_present_utc_dates(existing_bars)
-                        # Missing weekdays (or any calendar day for 24/7 crypto) anywhere inside the month
-                        missing_days = [
-                            d for d in all_mo_days
-                            if d not in present_days
-                            and (is_247 or (d.weekday() < 5 and not is_major_global_holiday(d)))
-                        ]
-                        # Refresh the tail (prev_end - 1 day .. mo_end) for open/trailing months or truncated past months
-                        if mode == "repair" and is_past_closed_month and prev_end_sec >= (mo_end_ts - 4 * 86400):
-                            tail_days = []
-                        else:
-                            overlap_dt = datetime.datetime.fromtimestamp(
-                                max(mo_start_ts, prev_end_sec - 86400),
-                                tz=datetime.timezone.utc,
-                            ).date()
-                            tail_days = [d for d in all_mo_days if d >= overlap_dt]
-                        # Include Sundays when surrounding weekday is missing (evening market open bars)
-                        sun_open_days: List[datetime.date] = []
-                        if not is_247:
-                            missing_set = set(missing_days)
-                            for d in all_mo_days:
-                                if d.weekday() == 6 and d not in present_days:
-                                    if (d + datetime.timedelta(days=1)) in missing_set:
-                                        sun_open_days.append(d)
-                        days_to_fetch = sorted(set(missing_days) | set(tail_days) | set(sun_open_days))
-
-                    if not days_to_fetch:
-                        skipped_count += 1
-                        year_has_binary = True
-                        sym_had_any_month_ok = True
-                        continue
-
-                    print(
-                        f"  -> {sym} {yr}-{mo:02d} [{mode}]: fetching {len(days_to_fetch)} day(s) "
-                        f"(existing={prev_count:,}, range={days_to_fetch[0]}..{days_to_fetch[-1]})"
-                    )
-                    new_bars, failed_days = fetch_dukascopy_m1_days(sym, days_to_fetch, limiter)
-                    used_provider = "dukascopy"
-
-                    # Exact-parity Crypto fallback on Binance for any days that failed on Dukascopy
-                    if failed_days and binance_sym and (is_247 or (ALLOW_BINANCE_FX_FALLBACK and not new_bars and not existing_bars)):
-                        had_duka_bars = bool(new_bars)
-                        still_failed: List[Tuple[datetime.date, str]] = []
-                        for f_day, f_err in failed_days:
-                            d_start = int(datetime.datetime(f_day.year, f_day.month, f_day.day, tzinfo=datetime.timezone.utc).timestamp())
-                            d_end = min(d_start + 86399, mo_end_ts)
-                            b_bars = fetch_binance_range(api_http, binance_sym, "1m", d_start, d_end)
-                            if b_bars:
-                                new_bars.update(b_bars)
-                                used_provider = "dukascopy+binance" if had_duka_bars else "binance"
-                            else:
-                                still_failed.append((f_day, f_err))
-                        failed_days = still_failed
-
-                    # Legacy fallback when Dukascopy returned zero bars at all for a brand-new pair/month
-                    if not new_bars and not existing_bars and binance_sym and (is_247 or ALLOW_BINANCE_FX_FALLBACK):
-                        f_start_ts = int(datetime.datetime(days_to_fetch[0].year, days_to_fetch[0].month, days_to_fetch[0].day, tzinfo=datetime.timezone.utc).timestamp())
-                        new_bars = fetch_binance_range(api_http, binance_sym, "1m", max(mo_start_ts, f_start_ts), mo_end_ts)
-                        if new_bars:
-                            used_provider = "binance"
-                            failed_days = []
-
-                    # Merge logic: in clean full backfill, prefer fresh cleaned data; otherwise preserve existing + overlay new
-                    if mode == "backfill" and not failed_days and new_bars:
-                        merged_bars: BarMap = {
-                            ts: bar for ts, bar in new_bars.items() if mo_start_ts <= ts <= mo_end_ts
-                        }
-                        # Safety check against massive silent drop on backfill vs healthy R2 chunk
-                        if prev_count > 0 and len(merged_bars) < int(prev_count * 0.80):
-                            print(
-                                f"     [safety] {sym} {yr}-{mo:02d}: fresh backfill ({len(merged_bars):,}) < 80% of existing ({prev_count:,}); merging instead of replacing",
-                                file=sys.stderr,
-                            )
-                            safe_merge = dict(existing_bars)
-                            safe_merge.update(merged_bars)
-                            merged_bars = safe_merge
-                    else:
-                        merged_bars = dict(existing_bars)
-                        for ts, bar in new_bars.items():
-                            if mo_start_ts <= ts <= mo_end_ts:
-                                merged_bars[ts] = bar
-
-                    merged_bars = strip_flat_closed_bars(merged_bars, is_h1=False, is_247=is_247)
-                    recovered_new_ts = sum(1 for ts in merged_bars.keys() if ts not in existing_bars)
-                    added_bars = recovered_new_ts
-
-                    if not merged_bars:
-                        if failed_days:
-                            failed_count += 1
-                            sample_f = ", ".join(d.isoformat() for d, _ in failed_days[:5])
-                            msg = f"{sym} {yr}-{mo:02d}: FAILED ({len(failed_days)} day(s) failed: {sample_f})"
-                            print(f"     [error] {msg}", file=sys.stderr)
-                            details.append(msg)
-                        else:
-                            print(f"     [skip] {sym} {yr}-{mo:02d}: no candles returned")
-                            skipped_count += 1
-                        continue
-
-                    new_end_sec = max(merged_bars.keys())
-
-                    if failed_days:
-                        # Save any newly recovered bars so progress is preserved, while still marking month FAILED
-                        if added_bars > 0 and len(merged_bars) >= int(prev_count * 0.90):
-                            gz_bytes, bar_count, start_sec, end_sec = pack_brb1_gz(merged_bars, digits, is_h1=False)
-                            fname = f"{sym}_{yr}_{mo:02d}.bin.gz"
-                            api_upload_binary(api_http, sym, ym, fname, gz_bytes, bar_count, start_sec, end_sec)
-                            updated_count += 1
-                            year_has_binary = True
-                            sym_had_any_month_ok = True
-                            for hts, hbar in aggregate_m1_to_h1(merged_bars).items():
-                                sym_h1_additions[hts] = hbar
-                        failed_count += 1
-                        sample_f = ", ".join(d.isoformat() for d, _ in failed_days[:6])
-                        msg = (
-                            f"{sym} {yr}-{mo:02d}: PARTIAL/FAILED — {len(failed_days)} day(s) failed "
-                            f"({sample_f}); +{added_bars:,} bars saved (total {len(merged_bars):,})"
-                        )
-                        print(f"     [error] {msg}", file=sys.stderr)
-                        details.append(msg)
-                        continue
-
-                    if mode != "backfill" and ex_ds and added_bars == 0 and new_end_sec <= prev_end_sec and len(merged_bars) == prev_count:
-                        print(f"     [up-to-date] {sym} {yr}-{mo:02d}: {len(merged_bars):,} bars")
-                        skipped_count += 1
-                        year_has_binary = True
-                        sym_had_any_month_ok = True
-                        continue
-
-                    gz_bytes, bar_count, start_sec, end_sec = pack_brb1_gz(merged_bars, digits, is_h1=False)
-                    fname = f"{sym}_{yr}_{mo:02d}.bin.gz"
-                    api_upload_binary(api_http, sym, ym, fname, gz_bytes, bar_count, start_sec, end_sec)
-                    updated_count += 1
-                    year_has_binary = True
+            # Repair fast-skip: for indices/equities with bank holidays, skip closed months above threshold.
+            # For Forex/Metals (and targeted runs), inspect R2 chunk directly so even 1 missing weekday is caught.
+            is_equity_or_regional = (sym.upper() in US_EQUITIES or sym.upper() in REGIONAL_INDICES)
+            if mode == "repair" and is_past_closed_month and ex_ds and is_equity_or_regional and not INPUT_SYMBOLS and not has_month_filter:
+                ex_start = int(ex_ds.get("start_sec") or 0)
+                ex_end = int(ex_ds.get("end_sec") or 0)
+                ex_bars = int(ex_ds.get("bar_count") or 0)
+                if (
+                    ex_bars >= min_expected
+                    and ex_start <= (mo_start_ts + 4 * 86400)
+                    and ex_end >= (mo_end_ts - 4 * 86400)
+                ):
+                    skipped_count += 1
+                    years_with_binary.add(yr)
                     sym_had_any_month_ok = True
+                    continue
 
-                    for hts, hbar in aggregate_m1_to_h1(merged_bars).items():
-                        sym_h1_additions[hts] = hbar
+            try:
+                existing_bars: BarMap = {}
+                prev_count = 0
+                prev_end_sec = 0
 
-                    kb = len(gz_bytes) / 1024.0
-                    msg = f"{sym} {yr}-{mo:02d}: +{added_bars:,} bars (total {bar_count:,}, {kb:.1f} KB via {used_provider})"
-                    print(f"     [uploaded] {msg}")
-                    details.append(msg)
+                if ex_ds and ex_ds.get("id"):
+                    raw_prev = api_download_bytes(api_http, str(ex_ds["id"]))
+                    if raw_prev:
+                        existing_bars = unpack_brb1_gz(raw_prev, is_247=is_247)
+                        prev_count = len(existing_bars)
+                        if existing_bars:
+                            prev_end_sec = max(existing_bars.keys())
 
-                except Exception as exc:
+                all_mo_days = [
+                    d for d in iter_days(mo_start_date, mo_end_date)
+                    if is_247 or d.weekday() != 5
+                ]
+
+                if mode == "backfill" or not existing_bars:
+                    days_to_fetch = all_mo_days
+                else:
+                    present_days = get_present_utc_dates(existing_bars)
+                    # Missing weekdays (or any calendar day for 24/7 crypto) anywhere inside the month
+                    missing_days = [
+                        d for d in all_mo_days
+                        if d not in present_days
+                        and (is_247 or (d.weekday() < 5 and not is_major_global_holiday(d)))
+                    ]
+                    # Refresh the tail (prev_end - 1 day .. mo_end) for open/trailing months or truncated past months
+                    if mode == "repair" and is_past_closed_month and prev_end_sec >= (mo_end_ts - 4 * 86400):
+                        tail_days = []
+                    else:
+                        overlap_dt = datetime.datetime.fromtimestamp(
+                            max(mo_start_ts, prev_end_sec - 86400),
+                            tz=datetime.timezone.utc,
+                        ).date()
+                        tail_days = [d for d in all_mo_days if d >= overlap_dt]
+                    # Include Sundays when surrounding weekday is missing (evening market open bars)
+                    sun_open_days: List[datetime.date] = []
+                    if not is_247:
+                        missing_set = set(missing_days)
+                        for d in all_mo_days:
+                            if d.weekday() == 6 and d not in present_days:
+                                if (d + datetime.timedelta(days=1)) in missing_set:
+                                    sun_open_days.append(d)
+                    days_to_fetch = sorted(set(missing_days) | set(tail_days) | set(sun_open_days))
+
+                if not days_to_fetch:
+                    skipped_count += 1
+                    years_with_binary.add(yr)
+                    sym_had_any_month_ok = True
+                    continue
+
+                is_pre_tag = " [pre-1m]" if (not has_month_filter and yr < sym_earliest_year) else ""
+                print(
+                    f"  -> {sym} {yr}-{mo:02d} [{mode}]{is_pre_tag}: fetching {len(days_to_fetch)} day(s) "
+                    f"(existing={prev_count:,}, range={days_to_fetch[0]}..{days_to_fetch[-1]})"
+                )
+                new_bars, failed_days = fetch_dukascopy_m1_days(sym, days_to_fetch, limiter)
+                used_provider = "dukascopy"
+
+                # Exact-parity Crypto fallback on Binance for any days that failed on Dukascopy
+                if failed_days and binance_sym and (is_247 or (ALLOW_BINANCE_FX_FALLBACK and not new_bars and not existing_bars)):
+                    had_duka_bars = bool(new_bars)
+                    still_failed: List[Tuple[datetime.date, str]] = []
+                    for f_day, f_err in failed_days:
+                        d_start = int(datetime.datetime(f_day.year, f_day.month, f_day.day, tzinfo=datetime.timezone.utc).timestamp())
+                        d_end = min(d_start + 86399, mo_end_ts)
+                        b_bars = fetch_binance_range(api_http, binance_sym, "1m", d_start, d_end)
+                        if b_bars:
+                            new_bars.update(b_bars)
+                            used_provider = "dukascopy+binance" if had_duka_bars else "binance"
+                        else:
+                            still_failed.append((f_day, f_err))
+                    failed_days = still_failed
+
+                # Legacy fallback when Dukascopy returned zero bars at all for a brand-new pair/month
+                if not new_bars and not existing_bars and binance_sym and (is_247 or ALLOW_BINANCE_FX_FALLBACK):
+                    f_start_ts = int(datetime.datetime(days_to_fetch[0].year, days_to_fetch[0].month, days_to_fetch[0].day, tzinfo=datetime.timezone.utc).timestamp())
+                    new_bars = fetch_binance_range(api_http, binance_sym, "1m", max(mo_start_ts, f_start_ts), mo_end_ts)
+                    if new_bars:
+                        used_provider = "binance"
+                        failed_days = []
+
+                # Merge logic: in clean full backfill, prefer fresh cleaned data; otherwise preserve existing + overlay new
+                if mode == "backfill" and not failed_days and new_bars:
+                    merged_bars: BarMap = {
+                        ts: bar for ts, bar in new_bars.items() if mo_start_ts <= ts <= mo_end_ts
+                    }
+                    # Safety check against massive silent drop on backfill vs healthy R2 chunk
+                    if prev_count > 0 and len(merged_bars) < int(prev_count * 0.80):
+                        print(
+                            f"  [safety] {sym} {yr}-{mo:02d}: fresh backfill ({len(merged_bars):,}) < 80% of existing ({prev_count:,}); merging instead of replacing",
+                            file=sys.stderr,
+                        )
+                        safe_merge = dict(existing_bars)
+                        safe_merge.update(merged_bars)
+                        merged_bars = safe_merge
+                else:
+                    merged_bars = dict(existing_bars)
+                    for ts, bar in new_bars.items():
+                        if mo_start_ts <= ts <= mo_end_ts:
+                            merged_bars[ts] = bar
+
+                merged_bars = strip_flat_closed_bars(merged_bars, is_h1=False, is_247=is_247)
+                recovered_new_ts = sum(1 for ts in merged_bars.keys() if ts not in existing_bars)
+                added_bars = recovered_new_ts
+
+                if not merged_bars:
+                    if failed_days:
+                        failed_count += 1
+                        sample_f = ", ".join(d.isoformat() for d, _ in failed_days[:5])
+                        msg = f"{sym} {yr}-{mo:02d}: FAILED ({len(failed_days)} day(s) failed: {sample_f})"
+                        print(f"  [error] {msg}", file=sys.stderr)
+                        details.append(msg)
+                    else:
+                        print(f"  [skip] {sym} {yr}-{mo:02d}: no candles returned")
+                        skipped_count += 1
+                    continue
+
+                new_end_sec = max(merged_bars.keys())
+
+                if failed_days:
+                    # Save any newly recovered bars so progress is preserved, while still marking month FAILED
+                    if added_bars > 0 and len(merged_bars) >= int(prev_count * 0.90):
+                        gz_bytes, bar_count, start_sec, end_sec = pack_brb1_gz(merged_bars, digits, is_h1=False)
+                        fname = f"{sym}_{yr}_{mo:02d}.bin.gz"
+                        api_upload_binary(api_http, sym, ym, fname, gz_bytes, bar_count, start_sec, end_sec)
+                        updated_count += 1
+                        years_with_binary.add(yr)
+                        sym_had_any_month_ok = True
+                        for hts, hbar in aggregate_m1_to_h1(merged_bars).items():
+                            sym_h1_additions[hts] = hbar
                     failed_count += 1
-                    err_msg = f"{sym} {yr}-{mo:02d}: FAILED ({exc})"
-                    print(f"     [error] {err_msg}", file=sys.stderr)
-                    details.append(err_msg)
+                    sample_f = ", ".join(d.isoformat() for d, _ in failed_days[:6])
+                    msg = (
+                        f"{sym} {yr}-{mo:02d}: PARTIAL/FAILED — {len(failed_days)} day(s) failed "
+                        f"({sample_f}); +{added_bars:,} bars saved (total {len(merged_bars):,})"
+                    )
+                    print(f"  [error] {msg}", file=sys.stderr)
+                    details.append(msg)
+                    continue
 
-            if year_has_binary and (sym, yr) in existing_legacy_csv:
+                if mode != "backfill" and ex_ds and added_bars == 0 and new_end_sec <= prev_end_sec and len(merged_bars) == prev_count:
+                    print(f"  [up-to-date] {sym} {yr}-{mo:02d}: {len(merged_bars):,} bars")
+                    skipped_count += 1
+                    years_with_binary.add(yr)
+                    sym_had_any_month_ok = True
+                    continue
+
+                gz_bytes, bar_count, start_sec, end_sec = pack_brb1_gz(merged_bars, digits, is_h1=False)
+                fname = f"{sym}_{yr}_{mo:02d}.bin.gz"
+                api_upload_binary(api_http, sym, ym, fname, gz_bytes, bar_count, start_sec, end_sec)
+                updated_count += 1
+                years_with_binary.add(yr)
+                sym_had_any_month_ok = True
+
+                for hts, hbar in aggregate_m1_to_h1(merged_bars).items():
+                    sym_h1_additions[hts] = hbar
+
+                kb = len(gz_bytes) / 1024.0
+                msg = f"{sym} {yr}-{mo:02d}: +{added_bars:,} bars (total {bar_count:,}, {kb:.1f} KB via {used_provider})"
+                print(f"  [uploaded] {msg}")
+                details.append(msg)
+
+            except Exception as exc:
+                failed_count += 1
+                err_msg = f"{sym} {yr}-{mo:02d}: FAILED ({exc})"
+                print(f"  [error] {err_msg}", file=sys.stderr)
+                details.append(err_msg)
+
+        for yr in sorted(years_with_binary):
+            if yr in years and (sym, yr) in existing_legacy_csv:
                 pruned = api_prune_legacy(api_http, sym, yr)
                 if pruned:
-                    print(f"     [pruned] Removed legacy {sym}_{yr}.csv (replaced by monthly .bin.gz chunks)")
+                    print(f"  [pruned] Removed legacy {sym}_{yr}.csv (replaced by monthly .bin.gz chunks)")
 
         # Build / Update / Repair Multi-Year 1h Context Binary (year = 0, includes 6 months pre-lookback)
         if sym_had_any_month_ok:
@@ -1433,14 +1517,17 @@ def main() -> int:
                         failed_count += 1
                         sample_h1 = ", ".join(f"{y}-{m:02d}" for (y, m), _ in failed_h1[:6])
                         h1_err = f"{sym} H1 context: {len(failed_h1)} month(s) failed ({sample_h1})"
-                        print(f"     [error] {h1_err}", file=sys.stderr)
+                        print(f"  [error] {h1_err}", file=sys.stderr)
                         details.append(h1_err)
                     if not fetched_h1 and not h1_bars and binance_sym and (is_247 or ALLOW_BINANCE_FX_FALLBACK):
                         s_y, s_m = uniq_h1_months[0]
                         e_y, e_m = uniq_h1_months[-1]
                         e_last = calendar.monthrange(e_y, e_m)[1]
                         s_ts = int(datetime.datetime(s_y, s_m, 1, tzinfo=datetime.timezone.utc).timestamp())
-                        e_ts = min(int(datetime.datetime(e_y, e_m, e_last, 23, 59, 59, tzinfo=datetime.timezone.utc).timestamp()), int(now_utc.timestamp()))
+                        e_ts = min(
+                            int(datetime.datetime(e_y, e_m, e_last, 23, 59, 59, tzinfo=datetime.timezone.utc).timestamp()),
+                            int(now_utc.timestamp()),
+                        )
                         fetched_h1 = fetch_binance_range(api_http, binance_sym, "1h", s_ts, e_ts)
                     for hts, hbar in fetched_h1.items():
                         h1_bars[hts] = hbar
@@ -1457,11 +1544,11 @@ def main() -> int:
                     if (not ex_h1) or new_h1_count != prev_h1_count or new_h1_end > prev_h1_end or bool(sym_h1_additions):
                         gz_h1, h1_cnt, h1_s, h1_e = pack_brb1_gz(h1_bars, digits, is_h1=True)
                         api_upload_binary(api_http, sym, 0, f"{sym}_h1.bin.gz", gz_h1, h1_cnt, h1_s, h1_e)
-                        print(f"     [h1-context] {sym}_h1.bin.gz: {h1_cnt:,} 1h bars ({len(gz_h1)/1024.0:.1f} KB)")
+                        print(f"  [h1-context] {sym}_h1.bin.gz: {h1_cnt:,} 1h bars ({len(gz_h1) / 1024.0:.1f} KB)")
             except Exception as exc:
                 failed_count += 1
                 err_h1 = f"{sym} H1 context: FAILED ({exc})"
-                print(f"     [error] {err_h1}", file=sys.stderr)
+                print(f"  [error] {err_h1}", file=sys.stderr)
                 details.append(err_h1)
 
     elapsed = time.monotonic() - t_start
@@ -1472,7 +1559,7 @@ def main() -> int:
         f"{updated_count} month(s) updated, {skipped_count} up-to-date, {failed_count} failed "
         f"({limiter.total_requests} Duka reqs, {limiter.retry_count} retries, {elapsed:.1f}s)."
     )
-    print(f"[BarReplay v3.2.0 R2 Binary Sync] {status.upper()} — {summary}")
+    print(f"[BarReplay v3.3.0 R2 Binary Sync] {status.upper()} — {summary}")
 
     api_report_status(api_http, {
         "status": status,
