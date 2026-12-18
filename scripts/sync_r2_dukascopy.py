@@ -247,6 +247,23 @@ def get_symbol_spec(symbol: str) -> Tuple[str, float, int, bool, Optional[str], 
     return (sym, 1000.0, 2, False, None, 0.0001, 1000000.0)
 
 
+FIAT_CCY = {
+    "USD", "EUR", "GBP", "JPY", "AUD", "NZD", "CAD", "CHF",
+    "SEK", "NOK", "DKK", "PLN", "HUF", "CZK", "ZAR", "MXN",
+    "TRY", "SGD", "HKD", "CNH", "ILS", "RON", "BRL", "INR",
+}
+
+
+def get_duka_vol_multiplier(symbol: str) -> float:
+    """Dukascopy .bi5 volume is float32 in millions of base units.
+    Scale 6-letter Fiat FX pairs x1,000 (thousands/micro-lots) and Metals/Indices/Commodities/Stocks/Crypto
+    x1,000,000 (base units/ounces) so fractional 1m volumes (e.g. XAUUSD 0.0004..0.25) preserve full resolution."""
+    sym = re.sub(r"[^A-Z0-9]", "", (symbol or "").upper())
+    if len(sym) == 6 and sym[:3] in FIAT_CCY and sym[3:] in FIAT_CCY:
+        return 1000.0
+    return 1_000_000.0
+
+
 # --- Calendar, Holiday & NY-DST Helpers (Zero External Dependencies) ---
 def nth_sunday_utc(year: int, month: int, nth: int, hour_utc: int) -> int:
     first_dow_sun0 = (datetime.date(year, month, 1).weekday() + 1) % 7
@@ -473,7 +490,7 @@ def pack_brb1_gz(bars: BarMap, digits: int, is_h1: bool = False) -> Tuple[bytes,
             max(0, int(round(h * scale))) & 0xFFFFFFFF,
             max(0, int(round(l * scale))) & 0xFFFFFFFF,
             max(0, int(round(c * scale))) & 0xFFFFFFFF,
-            max(0, int(v)) & 0xFFFFFFFF,
+            min(0xFFFFFFFF, max(0, int(v))),
         )
         off += 24
 
@@ -589,6 +606,7 @@ def _unpack_duka_bi5(
     scale: float,
     min_px: float,
     max_px: float,
+    vol_mult: float = 1000.0,
 ) -> List[BarRow]:
     # Raises ValueError / lzma.LZMAError on corrupt or truncated payloads so caller retries!
     raw = lzma.decompress(raw_lzma)
@@ -625,7 +643,8 @@ def _unpack_duka_bi5(
         c = c_i / adj_scale
         l = l_i / adj_scale
         h = h_i / adj_scale
-        rows.append((base_ts + dt_sec, o, max(o, h, l, c), min(o, h, l, c), c, max(1, int(round(vol_f)))))
+        vol_int = min(0xFFFFFFFF, max(1, int(round(vol_f * vol_mult))))
+        rows.append((base_ts + dt_sec, o, max(o, h, l, c), min(o, h, l, c), c, vol_int))
     return rows
 
 
@@ -640,6 +659,7 @@ def _fetch_dukascopy_bi5_url(
     allow_empty_200_retry: bool = True,
     max_attempts: Optional[int] = None,
     log_failure: bool = True,
+    vol_mult: float = 1000.0,
 ) -> Tuple[List[BarRow], bool, str]:
     """
     Returns (rows, ok, err_reason).
@@ -699,7 +719,7 @@ def _fetch_dukascopy_bi5_url(
                     time.sleep(backoff)
                 continue
 
-            rows = _unpack_duka_bi5(content, base_ts, scale, min_px, max_px)
+            rows = _unpack_duka_bi5(content, base_ts, scale, min_px, max_px, vol_mult=vol_mult)
             return rows, True, ""
 
         except (lzma.LZMAError, ValueError) as exc:
@@ -732,6 +752,7 @@ def fetch_dukascopy_day(
     min_px: float,
     max_px: float,
     limiter: RateLimiter,
+    vol_mult: float = 1000.0,
 ) -> Tuple[List[BarRow], bool, str]:
     mm = f"{day_date.month - 1:02d}"
     dd = f"{day_date.day:02d}"
@@ -739,7 +760,7 @@ def fetch_dukascopy_day(
     base_ts = int(datetime.datetime(day_date.year, day_date.month, day_date.day, tzinfo=datetime.timezone.utc).timestamp())
     label = f"{duka_sym} {day_date.isoformat()}"
     rows, ok, err = _fetch_dukascopy_bi5_url(
-        direct_url, base_ts, scale, min_px, max_px, limiter, label=label, log_failure=not USE_PROXY_FALLBACK
+        direct_url, base_ts, scale, min_px, max_px, limiter, label=label, log_failure=not USE_PROXY_FALLBACK, vol_mult=vol_mult
     )
     if ok or not USE_PROXY_FALLBACK or not API_BASE:
         return rows, ok, err
@@ -749,7 +770,7 @@ def fetch_dukascopy_day(
         f"&granularity=m1&year={day_date.year}&month={day_date.month - 1}&day={day_date.day}"
     )
     p_rows, p_ok, p_err = _fetch_dukascopy_bi5_url(
-        proxy_url, base_ts, scale, min_px, max_px, limiter, label=f"{label} [proxy]", max_attempts=2, log_failure=False
+        proxy_url, base_ts, scale, min_px, max_px, limiter, label=f"{label} [proxy]", max_attempts=2, log_failure=False, vol_mult=vol_mult
     )
     if p_ok:
         print(f"  [proxy-ok] {label}: recovered via {API_BASE}/dukascopy ({len(p_rows)} bars)")
@@ -766,13 +787,14 @@ def fetch_dukascopy_h1_month(
     min_px: float,
     max_px: float,
     limiter: RateLimiter,
+    vol_mult: float = 1000.0,
 ) -> Tuple[List[BarRow], bool, str]:
     mm = f"{month - 1:02d}"
     direct_url = f"https://datafeed.dukascopy.com/datafeed/{duka_sym}/{year}/{mm}/BID_candles_hour_1.bi5"
     base_ts = int(datetime.datetime(year, month, 1, tzinfo=datetime.timezone.utc).timestamp())
     label = f"{duka_sym} {year}-{month:02d} (H1)"
     rows, ok, err = _fetch_dukascopy_bi5_url(
-        direct_url, base_ts, scale, min_px, max_px, limiter, label=label, log_failure=not USE_PROXY_FALLBACK
+        direct_url, base_ts, scale, min_px, max_px, limiter, label=label, log_failure=not USE_PROXY_FALLBACK, vol_mult=vol_mult
     )
     if ok or not USE_PROXY_FALLBACK or not API_BASE:
         return rows, ok, err
@@ -782,7 +804,7 @@ def fetch_dukascopy_h1_month(
         f"&granularity=h1&year={year}&month={month - 1}"
     )
     p_rows, p_ok, p_err = _fetch_dukascopy_bi5_url(
-        proxy_url, base_ts, scale, min_px, max_px, limiter, label=f"{label} [proxy]", max_attempts=2, log_failure=False
+        proxy_url, base_ts, scale, min_px, max_px, limiter, label=f"{label} [proxy]", max_attempts=2, log_failure=False, vol_mult=vol_mult
     )
     if p_ok:
         print(f"  [proxy-ok] {label}: recovered via {API_BASE}/dukascopy ({len(p_rows)} bars)")
@@ -797,6 +819,7 @@ def fetch_dukascopy_m1_days(
     limiter: RateLimiter,
 ) -> Tuple[BarMap, List[Tuple[datetime.date, str]]]:
     duka_sym, scale, _digits, is_247, _bin_sym, min_px, max_px = get_symbol_spec(symbol)
+    vol_mult = get_duka_vol_multiplier(symbol)
     target_days = sorted({d for d in days_list if is_247 or d.weekday() != 5})
     out: BarMap = {}
     failed: List[Tuple[datetime.date, str]] = []
@@ -805,7 +828,7 @@ def fetch_dukascopy_m1_days(
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
         fut_map = {
-            pool.submit(fetch_dukascopy_day, duka_sym, d, scale, min_px, max_px, limiter): d
+            pool.submit(fetch_dukascopy_day, duka_sym, d, scale, min_px, max_px, limiter, vol_mult): d
             for d in target_days
         }
         for fut in concurrent.futures.as_completed(fut_map):
@@ -827,6 +850,7 @@ def fetch_dukascopy_h1_months(
     limiter: RateLimiter,
 ) -> Tuple[BarMap, List[Tuple[Tuple[int, int], str]]]:
     duka_sym, scale, _digits, _is_247, _bin_sym, min_px, max_px = get_symbol_spec(symbol)
+    vol_mult = get_duka_vol_multiplier(symbol)
     uniq = sorted(set(months_list))
     out: BarMap = {}
     failed: List[Tuple[Tuple[int, int], str]] = []
@@ -835,7 +859,7 @@ def fetch_dukascopy_h1_months(
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
         fut_map = {
-            pool.submit(fetch_dukascopy_h1_month, duka_sym, y, m, scale, min_px, max_px, limiter): (y, m)
+            pool.submit(fetch_dukascopy_h1_month, duka_sym, y, m, scale, min_px, max_px, limiter, vol_mult): (y, m)
             for (y, m) in uniq
         }
         for fut in concurrent.futures.as_completed(fut_map):
@@ -1541,7 +1565,7 @@ def main() -> int:
                 if h1_bars:
                     new_h1_count = len(h1_bars)
                     new_h1_end = max(h1_bars.keys())
-                    if (not ex_h1) or new_h1_count != prev_h1_count or new_h1_end > prev_h1_end or bool(sym_h1_additions):
+                    if (not ex_h1) or mode == "backfill" or new_h1_count != prev_h1_count or new_h1_end > prev_h1_end or bool(sym_h1_additions):
                         gz_h1, h1_cnt, h1_s, h1_e = pack_brb1_gz(h1_bars, digits, is_h1=True)
                         api_upload_binary(api_http, sym, 0, f"{sym}_h1.bin.gz", gz_h1, h1_cnt, h1_s, h1_e)
                         print(f"  [h1-context] {sym}_h1.bin.gz: {h1_cnt:,} 1h bars ({len(gz_h1) / 1024.0:.1f} KB)")
