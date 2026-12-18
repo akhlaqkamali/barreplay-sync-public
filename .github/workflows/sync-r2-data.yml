@@ -34,7 +34,7 @@ permissions:
 
 concurrency:
   group: barreplay-r2-sync
-  cancel-in-progress: ${{ github.event_name == 'schedule' }}
+  cancel-in-progress: false
 
 jobs:
   sync-r2:
