@@ -11,11 +11,11 @@ on:
         required: false
         default: ''
       years:
-        description: 'Year(s) to sync (e.g. 2026 or 2025-2026; blank = current year, or all R2 years in repair mode)'
+        description: 'Year(s) to sync (e.g. 2026 or 2020-2026; blank = current year, or all R2 years in repair mode)'
         required: false
         default: ''
       months:
-        description: 'Optional month(s) filter (e.g. 2026-12, 2026-10..2026-12, or XAUUSD:2026-12,US100:2026-03)'
+        description: 'Optional month(s) filter (e.g. 2026-12, 2026-10..2026-12, or XAUUSD:2020-05,US100:2026-03)'
         required: false
         default: ''
       mode:
@@ -37,10 +37,239 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  sync-r2:
+  plan:
+    name: Plan Sequential Chunks
     runs-on: ubuntu-latest
-    # Public repo standard runners have free minutes; 350m stays just under GitHub's 360m per-job hard limit
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.build.outputs.matrix }}
+    steps:
+      - name: Build sequential (symbol, year) job matrix
+        id: build
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_SYMBOLS: ${{ github.event.inputs.symbols }}
+          INPUT_YEARS: ${{ github.event.inputs.years }}
+          INPUT_MONTHS: ${{ github.event.inputs.months }}
+          INPUT_MODE: ${{ github.event.inputs.mode || 'incremental' }}
+          BARREPLAY_API_URL: ${{ secrets.BARREPLAY_API_URL || 'https://barreplay.online' }}
+          SYNC_SECRET: ${{ secrets.SYNC_SECRET }}
+        run: |
+          python3 - <<'PY'
+          import datetime
+          import json
+          import math
+          import os
+          import re
+          import urllib.request
+
+          DEFAULT_SYMBOLS = [
+              "XAUUSD", "XAGUSD", "EURUSD", "GBPUSD", "AUDUSD", "NZDUSD",
+              "USDCAD", "USDCHF", "USDJPY", "EURJPY", "GBPJPY",
+              "US30", "US100", "US500", "BTCUSD", "ETHUSD",
+          ]
+
+          event_name = (os.environ.get("EVENT_NAME") or "").strip()
+          in_symbols = (os.environ.get("INPUT_SYMBOLS") or "").strip()
+          in_years = (os.environ.get("INPUT_YEARS") or "").strip()
+          in_months = (os.environ.get("INPUT_MONTHS") or "").strip()
+          mode = (os.environ.get("INPUT_MODE") or "incremental").strip().lower()
+          if mode not in ("incremental", "backfill", "repair"):
+              mode = "incremental"
+
+          api_base = (os.environ.get("BARREPLAY_API_URL") or "https://barreplay.online").strip().rstrip("/")
+          sync_secret = (os.environ.get("SYNC_SECRET") or "").strip()
+          now_utc = datetime.datetime.now(datetime.timezone.utc)
+          cur_year = now_utc.year
+          cur_ym = cur_year * 100 + now_utc.month
+
+          def parse_symbols(raw):
+              out = []
+              for part in re.split(r"[\s,;]+", raw or ""):
+                  clean = re.sub(r"[^A-Z0-9]", "", part.strip().upper())
+                  if len(clean) >= 3 and clean not in out:
+                      out.append(clean)
+              return out
+
+          def parse_years(raw):
+              txt = (raw or "").strip()
+              if not txt:
+                  yrs = [cur_year]
+                  if now_utc.month == 1 and now_utc.day <= 3:
+                      yrs.insert(0, cur_year - 1)
+                  return yrs
+              out = set()
+              for part in re.split(r"[\s,;]+", txt):
+                  if not part:
+                      continue
+                  m = re.match(r"^(\d{4})-(\d{4})$", part)
+                  if m:
+                      y1, y2 = int(m.group(1)), int(m.group(2))
+                      for y in range(min(y1, y2), max(y1, y2) + 1):
+                          if 2003 <= y <= cur_year:
+                              out.add(y)
+                  elif re.match(r"^\d{4}$", part):
+                      y = int(part)
+                      if 2003 <= y <= cur_year:
+                          out.add(y)
+              return sorted(out) if out else [cur_year]
+
+          def fetch_config():
+              if not sync_secret:
+                  return {}
+              req = urllib.request.Request(
+                  f"{api_base}/api/sync/config",
+                  headers={
+                      "X-Sync-Secret": sync_secret,
+                      "User-Agent": "BarReplay-Actions-Planner/1.0",
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=25) as resp:
+                      data = json.loads(resp.read().decode("utf-8"))
+                      return data if isinstance(data, dict) and data.get("ok") else {}
+              except Exception as exc:
+                  print(f"[plan-warn] Could not query /api/sync/config ({exc}); using fallback defaults.")
+                  return {}
+
+          chunks = []
+
+          if event_name == "schedule":
+              cur_m = now_utc.strftime("%Y-%m")
+              if now_utc.day <= 3:
+                  first_of_mo = now_utc.replace(day=1)
+                  prev_m = (first_of_mo - datetime.timedelta(days=1)).strftime("%Y-%m")
+                  months_val = f"{prev_m},{cur_m}"
+              else:
+                  months_val = cur_m
+              chunks.append({
+                  "label": f"Daily Cron ({months_val})",
+                  "symbols": "",
+                  "years": "",
+                  "months": months_val,
+                  "mode": "incremental",
+                  "pre_m1": "1",
+              })
+          elif in_months:
+              # Targeted month(s) run (e.g. XAUUSD:2020-05 or 2026-10..2026-12)
+              explicit_syms = parse_symbols(in_symbols)
+              has_pair_prefix = ":" in in_months
+              if len(explicit_syms) > 1 and not has_pair_prefix:
+                  for sym in explicit_syms:
+                      chunks.append({
+                          "label": f"{sym} ({in_months})",
+                          "symbols": sym,
+                          "years": in_years,
+                          "months": in_months,
+                          "mode": mode,
+                          "pre_m1": "0",
+                      })
+              else:
+                  lbl_sym = ",".join(explicit_syms[:3]) + ("..." if len(explicit_syms) > 3 else "") if explicit_syms else "Targeted"
+                  chunks.append({
+                      "label": f"{lbl_sym} ({in_months})",
+                      "symbols": in_symbols,
+                      "years": in_years,
+                      "months": in_months,
+                      "mode": mode,
+                      "pre_m1": "0",
+                  })
+          else:
+              cfg = {}
+              symbols = parse_symbols(in_symbols)
+              need_cfg = (not symbols) or (mode == "repair" and not in_years)
+              if need_cfg:
+                  cfg = fetch_config()
+              if not symbols:
+                  symbols = [s.upper() for s in (cfg.get("symbols") or DEFAULT_SYMBOLS) if s]
+
+              # Index existing R2 binary years per symbol for repair mode auto-discovery
+              r2_years_by_sym = {}
+              for ds in cfg.get("datasets") or []:
+                  sk = str(ds.get("symbol") or "").upper()
+                  yk = int(ds.get("year") or 0)
+                  ds_id = str(ds.get("id") or "")
+                  ds_fmt = str(ds.get("format") or "")
+                  is_bin = ds_fmt == "bin" or ds_id.startswith("bin_") or str(ds.get("name") or "").endswith(".bin.gz")
+                  if sk and is_bin and 200301 <= yk <= cur_ym:
+                      r2_years_by_sym.setdefault(sk, set()).add(yk // 100)
+
+              explicit_years = parse_years(in_years) if in_years else None
+              default_years = parse_years("")
+
+              per_sym_years = []
+              total_pairs = 0
+              for sym in symbols:
+                  if explicit_years is not None:
+                      yrs = list(explicit_years)
+                  elif mode == "repair":
+                      found = sorted(r2_years_by_sym.get(sym) or [])
+                      yrs = found if found else list(default_years)
+                  else:
+                      yrs = list(default_years)
+                  per_sym_years.append((sym, yrs))
+                  total_pairs += len(yrs)
+
+              # Stay safely below GitHub's 256-job matrix cap by batching years only if needed
+              group_size = max(1, math.ceil(total_pairs / 240)) if total_pairs > 250 else 1
+
+              for sym, yrs in per_sym_years:
+                  yr_set = set(yrs)
+                  for idx in range(0, len(yrs), group_size):
+                      batch = yrs[idx:idx + group_size]
+                      is_contig = len(batch) > 1 and (batch[-1] - batch[0] + 1 == len(batch))
+                      y_spec = f"{batch[0]}-{batch[-1]}" if is_contig else ",".join(str(y) for y in batch)
+                      # Only need pre-1m December lookback if the immediately preceding year wasn't already planned
+                      need_pre = (idx == 0) or ((batch[0] - 1) not in yr_set)
+                      chunks.append({
+                          "label": f"{sym} {y_spec}",
+                          "symbols": sym,
+                          "years": y_spec,
+                          "months": "",
+                          "mode": mode,
+                          "pre_m1": "1" if need_pre else "0",
+                      })
+
+          if not chunks:
+              chunks.append({
+                  "label": f"Default ({cur_year})",
+                  "symbols": in_symbols,
+                  "years": in_years,
+                  "months": in_months,
+                  "mode": mode,
+                  "pre_m1": "1",
+              })
+
+          matrix_json = json.dumps({"include": chunks}, separators=(",", ":"))
+          print(f"Planned {len(chunks)} sequential job(s) [mode={mode}]:")
+          for i, c in enumerate(chunks, 1):
+              print(f"  {i:2d}. {c['label']} (symbols='{c['symbols']}', years='{c['years']}', months='{c['months']}', pre_m1={c['pre_m1']})")
+
+          gh_out = os.environ.get("GITHUB_OUTPUT")
+          if gh_out:
+              with open(gh_out, "a", encoding="utf-8") as f:
+                  f.write(f"matrix={matrix_json}\n")
+
+          gh_sum = os.environ.get("GITHUB_STEP_SUMMARY")
+          if gh_sum:
+              with open(gh_sum, "a", encoding="utf-8") as f:
+                  f.write(f"### Sequential R2 Sync Plan ({len(chunks)} job(s) · `{mode}`)\n\n")
+                  for i, c in enumerate(chunks, 1):
+                      f.write(f"{i}. **{c['label']}** (pre-1m: `{c['pre_m1']}`)\n")
+          PY
+
+  sync-r2:
+    name: Sync ${{ matrix.label }}
+    needs: plan
+    runs-on: ubuntu-latest
+    # Each (symbol, year) chunk gets its own fresh 6-hour runner budget (~30-45m typical)
     timeout-minutes: 350
+    strategy:
+      # Strictly sequential: preserves 3.0 req/s Dukascopy pacing and prevents _h1.bin.gz write races
+      max-parallel: 1
+      # If one year hits a Dukascopy 503 error, remaining years/pairs still finish automatically
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
 
     steps:
       - name: Checkout repository
@@ -58,35 +287,18 @@ jobs:
       - name: Install requests (fast, no pip self-upgrade)
         run: python -m pip install --quiet --disable-pip-version-check --no-cache-dir requests
 
-      - name: Compute smart month window for daily scheduled runs
-        id: window
-        shell: bash
-        run: |
-          if [ "${{ github.event_name }}" = "schedule" ]; then
-            CUR_YM=$(date -u +%Y-%m)
-            DAY_NUM=$(date -u +%-d)
-            if [ "$DAY_NUM" -le 3 ]; then
-              PREV_YM=$(date -u -d "$(date -u +%Y-%m-01) -1 day" +%Y-%m)
-              echo "months=${PREV_YM},${CUR_YM}" >> "$GITHUB_OUTPUT"
-            else
-              echo "months=${CUR_YM}" >> "$GITHUB_OUTPUT"
-            fi
-          else
-            echo "months=${{ github.event.inputs.months }}" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Run BarReplay v3.3 R2 Binary Sync (Dukascopy + Worker Proxy -> Binance crypto fallback)
+      - name: Run BarReplay v3.3 R2 Binary Sync (${{ matrix.label }})
         env:
           BARREPLAY_API_URL: ${{ secrets.BARREPLAY_API_URL || 'https://barreplay.online' }}
           SYNC_SECRET: ${{ secrets.SYNC_SECRET }}
-          SYNC_SYMBOLS: ${{ github.event.inputs.symbols }}
-          SYNC_YEARS: ${{ github.event.inputs.years }}
-          SYNC_MONTHS: ${{ steps.window.outputs.months }}
-          SYNC_MODE: ${{ github.event.inputs.mode || 'incremental' }}
+          SYNC_SYMBOLS: ${{ matrix.symbols }}
+          SYNC_YEARS: ${{ matrix.years }}
+          SYNC_MONTHS: ${{ matrix.months }}
+          SYNC_MODE: ${{ matrix.mode }}
           SYNC_SOURCE: ${{ github.event_name }}
           SYNC_WORKERS: '3'
           SYNC_RPS: '3.0'
           SYNC_RETRIES: '6'
           SYNC_DUKA_PROXY_FALLBACK: '1'
-          SYNC_PRE_M1_MONTHS: '1'
+          SYNC_PRE_M1_MONTHS: ${{ matrix.pre_m1 }}
         run: python -u scripts/sync_r2_dukascopy.py
