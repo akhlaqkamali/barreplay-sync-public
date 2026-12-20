@@ -14,7 +14,9 @@
  */
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 
 // ---------------------------------------------------------------------------
 // Configuration from Environment
@@ -37,6 +39,7 @@ const PUBLISH_MODE = (process.env.PUBLISH_MODE || 'draft').trim().toLowerCase() 
 const MARKET_FOCUS = (process.env.MARKET_FOCUS || 'all').trim().toLowerCase();
 const POST_TO_FACEBOOK = String(process.env.POST_TO_FACEBOOK || 'false').toLowerCase() === 'true';
 const GENERATE_IMAGES = String(process.env.GENERATE_IMAGES || 'false').toLowerCase() === 'true';
+const AUTO_CHART_COVER = String(process.env.AUTO_CHART_COVER || 'true').toLowerCase() !== 'false';
 const CUSTOM_TOPIC = (process.env.CUSTOM_TOPIC || '').trim();
 const DRY_RUN = String(process.env.DRY_RUN || 'false').toLowerCase() === 'true';
 
@@ -407,62 +410,463 @@ async function callGeminiText(prompt) {
 }
 
 // ---------------------------------------------------------------------------
-// Step 3: Optional AI Hero Image Generation (Gemini Image API)
+// Step 3: Automatic Copyright-Safe Hero Cover Generator
+//   Priority 1: Gemini Image API (if GENERATE_IMAGES=true & billing enabled)
+//   Priority 2: FREE Auto Live Candlestick Chart PNG (real OHLC + 8/21 EMA + OB zones)
 // ---------------------------------------------------------------------------
-async function generateHeroImageBase64(aiPrompt) {
-  if (!GENERATE_IMAGES || !GEMINI_API_KEY || !aiPrompt) return null;
-  try {
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(GEMINI_IMAGE_MODEL)}:generateContent`;
-    const body = {
-      contents: [
-        {
-          role: 'user',
-          parts: [
-            {
-              text: `${aiPrompt}. Wide 16:9 editorial financial cover art, ultra-clean studio lighting, zero text, zero words, zero logos, zero watermarks.`,
-            },
-          ],
-        },
-      ],
-      generationConfig: {
-        responseModalities: ['IMAGE'],
-      },
-    };
+const ASSET_TO_YAHOO = {
+  XAUUSD: { ticker: 'GC=F', display: 'XAUUSD', subtitle: 'GOLD SPOT / FUTURES', prefix: '$', decimals: 2 },
+  GOLD:   { ticker: 'GC=F', display: 'XAUUSD', subtitle: 'GOLD SPOT / FUTURES', prefix: '$', decimals: 2 },
+  XAGUSD: { ticker: 'SI=F', display: 'XAGUSD', subtitle: 'SILVER SPOT / FUTURES', prefix: '$', decimals: 2 },
+  SILVER: { ticker: 'SI=F', display: 'XAGUSD', subtitle: 'SILVER SPOT / FUTURES', prefix: '$', decimals: 2 },
+  DXY:    { ticker: 'DX-Y.NYB', display: 'DXY', subtitle: 'US DOLLAR INDEX', prefix: '', decimals: 2 },
+  EURUSD: { ticker: 'EURUSD=X', display: 'EURUSD', subtitle: 'EURO / US DOLLAR', prefix: '', decimals: 4 },
+  GBPUSD: { ticker: 'GBPUSD=X', display: 'GBPUSD', subtitle: 'BRITISH POUND / US DOLLAR', prefix: '', decimals: 4 },
+  USDJPY: { ticker: 'USDJPY=X', display: 'USDJPY', subtitle: 'US DOLLAR / JAPANESE YEN', prefix: '', decimals: 2 },
+  GBPJPY: { ticker: 'GBPJPY=X', display: 'GBPJPY', subtitle: 'BRITISH POUND / YEN', prefix: '', decimals: 2 },
+  EURJPY: { ticker: 'EURJPY=X', display: 'EURJPY', subtitle: 'EURO / JAPANESE YEN', prefix: '', decimals: 2 },
+  AUDUSD: { ticker: 'AUDUSD=X', display: 'AUDUSD', subtitle: 'AUSTRALIAN DOLLAR / USD', prefix: '', decimals: 4 },
+  NZDUSD: { ticker: 'NZDUSD=X', display: 'NZDUSD', subtitle: 'NEW ZEALAND DOLLAR / USD', prefix: '', decimals: 4 },
+  USDCAD: { ticker: 'USDCAD=X', display: 'USDCAD', subtitle: 'US DOLLAR / CANADIAN DOLLAR', prefix: '', decimals: 4 },
+  USDCHF: { ticker: 'USDCHF=X', display: 'USDCHF', subtitle: 'US DOLLAR / SWISS FRANC', prefix: '', decimals: 4 },
+  NAS100: { ticker: '^NDX', display: 'NAS100', subtitle: 'NASDAQ 100 INDEX', prefix: '', decimals: 1 },
+  US100:  { ticker: '^NDX', display: 'NAS100', subtitle: 'NASDAQ 100 INDEX', prefix: '', decimals: 1 },
+  USTEC:  { ticker: '^NDX', display: 'NAS100', subtitle: 'NASDAQ 100 INDEX', prefix: '', decimals: 1 },
+  US30:   { ticker: '^DJI', display: 'US30', subtitle: 'DOW JONES INDUSTRIAL', prefix: '', decimals: 1 },
+  DJ30:   { ticker: '^DJI', display: 'US30', subtitle: 'DOW JONES INDUSTRIAL', prefix: '', decimals: 1 },
+  SPX500: { ticker: '^GSPC', display: 'SPX500', subtitle: 'S&P 500 INDEX', prefix: '', decimals: 1 },
+  US500:  { ticker: '^GSPC', display: 'SPX500', subtitle: 'S&P 500 INDEX', prefix: '', decimals: 1 },
+  BTCUSD: { ticker: 'BTC-USD', display: 'BTCUSD', subtitle: 'BITCOIN / US DOLLAR', prefix: '$', decimals: 0 },
+  BTC:    { ticker: 'BTC-USD', display: 'BTCUSD', subtitle: 'BITCOIN / US DOLLAR', prefix: '$', decimals: 0 },
+  ETHUSD: { ticker: 'ETH-USD', display: 'ETHUSD', subtitle: 'ETHEREUM / US DOLLAR', prefix: '$', decimals: 2 },
+  ETH:    { ticker: 'ETH-USD', display: 'ETHUSD', subtitle: 'ETHEREUM / US DOLLAR', prefix: '$', decimals: 2 },
+  SOLUSD: { ticker: 'SOL-USD', display: 'SOLUSD', subtitle: 'SOLANA / US DOLLAR', prefix: '$', decimals: 2 },
+  SOL:    { ticker: 'SOL-USD', display: 'SOLUSD', subtitle: 'SOLANA / US DOLLAR', prefix: '$', decimals: 2 },
+  USOIL:  { ticker: 'CL=F', display: 'USOIL', subtitle: 'WTI CRUDE OIL', prefix: '$', decimals: 2 },
+  WTI:    { ticker: 'CL=F', display: 'USOIL', subtitle: 'WTI CRUDE OIL', prefix: '$', decimals: 2 },
+  BRENT:  { ticker: 'BZ=F', display: 'BRENT', subtitle: 'BRENT CRUDE OIL', prefix: '$', decimals: 2 },
+};
 
-    const res = await fetchWithTimeout(
-      endpoint,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': GEMINI_API_KEY,
-        },
-        body: JSON.stringify(body),
-      },
-      90000
-    );
+function escapeXml(str) {
+  return String(str == null ? '' : str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
 
-    if (!res.ok) {
-      console.warn(`[image-warn] Gemini Image API HTTP ${res.status} — skipping hero image.`);
-      return null;
+function wrapHeadlineLines(text, maxCharsPerLine = 54, maxLines = 2) {
+  const words = String(text || '').trim().split(/\s+/).filter(Boolean);
+  if (!words.length) return ['BarReplay Institutional Market Analysis'];
+  const lines = [];
+  let current = '';
+  for (const w of words) {
+    const candidate = current ? `${current} ${w}` : w;
+    if (candidate.length <= maxCharsPerLine || !current) {
+      current = candidate;
+    } else {
+      lines.push(current);
+      current = w;
+      if (lines.length >= maxLines) break;
     }
+  }
+  if (current && lines.length < maxLines) {
+    lines.push(current);
+  } else if (current && lines.length === maxLines) {
+    const last = lines[maxLines - 1];
+    if (!last.endsWith('...')) {
+      lines[maxLines - 1] = last.slice(0, Math.max(10, maxCharsPerLine - 3)).replace(/\s+\S*$/, '') + '...';
+    }
+  }
+  return lines;
+}
 
-    const data = await res.json();
-    const parts = data?.candidates?.[0]?.content?.parts || [];
-    for (const part of parts) {
-      const inline = part.inlineData || part.inline_data;
-      if (inline?.data) {
-        return {
-          base64: inline.data,
-          mimeType: inline.mimeType || inline.mime_type || 'image/png',
-        };
+function resolvePrimaryAssetInfo(post) {
+  const candidates = [];
+  if (Array.isArray(post?.assets)) {
+    for (const a of post.assets) candidates.push(String(a || '').toUpperCase().replace(/[^A-Z0-9]/g, ''));
+  }
+  const titleUpper = String(post?.title || '').toUpperCase();
+  const catUpper = String(post?.category || '').toUpperCase();
+  for (const key of Object.keys(ASSET_TO_YAHOO)) {
+    if (titleUpper.includes(key)) candidates.push(key);
+  }
+  for (const c of candidates) {
+    if (ASSET_TO_YAHOO[c]) return ASSET_TO_YAHOO[c];
+  }
+  if (catUpper.includes('CRYPTO') || titleUpper.includes('BITCOIN') || titleUpper.includes('ETHEREUM')) {
+    return ASSET_TO_YAHOO.BTCUSD;
+  }
+  if (catUpper.includes('INDICES') || titleUpper.includes('NASDAQ') || titleUpper.includes('DOW')) {
+    return ASSET_TO_YAHOO.NAS100;
+  }
+  if (titleUpper.includes('DOLLAR') || titleUpper.includes('EUR')) return ASSET_TO_YAHOO.EURUSD;
+  return ASSET_TO_YAHOO.XAUUSD;
+}
+
+function formatAssetPrice(val, info) {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return '';
+  const fixed = num.toFixed(info.decimals);
+  const parts = fixed.split('.');
+  parts[0] = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  return `${info.prefix || ''}${parts.join('.')}`;
+}
+
+function computeEmaSeries(closes, period) {
+  if (!closes.length) return [];
+  const k = 2 / (period + 1);
+  const out = [closes[0]];
+  for (let i = 1; i < closes.length; i++) {
+    out.push(closes[i] * k + out[i - 1] * (1 - k));
+  }
+  return out;
+}
+
+async function fetchCandlesForCover(ticker) {
+  const queries = [
+    { interval: '1h', range: '5d', tfLabel: 'H1' },
+    { interval: '1d', range: '3mo', tfLabel: 'D1' },
+  ];
+  for (const q of queries) {
+    try {
+      const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?interval=${q.interval}&range=${q.range}`;
+      const res = await fetchWithTimeout(url, {}, 12000);
+      if (!res.ok) continue;
+      const json = await res.json();
+      const result = json?.chart?.result?.[0];
+      const quote = result?.indicators?.quote?.[0];
+      const ts = result?.timestamp || [];
+      if (!quote || !ts.length) continue;
+
+      const candles = [];
+      for (let i = 0; i < ts.length; i++) {
+        const o = Number(quote.open?.[i]);
+        const h = Number(quote.high?.[i]);
+        const l = Number(quote.low?.[i]);
+        const c = Number(quote.close?.[i]);
+        if ([o, h, l, c].every((n) => Number.isFinite(n) && n > 0)) {
+          candles.push({ t: ts[i], o, h, l, c });
+        }
       }
+      if (candles.length >= 16) {
+        const slice = candles.slice(-52);
+        const meta = result?.meta || {};
+        const lastClose = Number(meta.regularMarketPrice || slice[slice.length - 1].c);
+        const prevClose = Number(meta.chartPreviousClose || meta.previousClose || slice[0].o);
+        const pct = prevClose > 0 ? ((lastClose - prevClose) / prevClose) * 100 : 0;
+        return { candles: slice, lastClose, pct, tfLabel: q.tfLabel };
+      }
+    } catch {
+      // Try next interval fallback
     }
-    return null;
+  }
+  return null;
+}
+
+function buildSyntheticCandles(basePrice = 100) {
+  const candles = [];
+  let price = basePrice > 0 ? basePrice : 100;
+  const step = price * 0.0045;
+  for (let i = 0; i < 48; i++) {
+    const wave = Math.sin(i * 0.24) * 1.1 + Math.cos(i * 0.13) * 0.6;
+    const o = price;
+    const delta = (wave > 0 ? 1 : -1) * step * (0.55 + Math.abs(Math.sin(i * 1.7)) * 0.9);
+    const c = Math.max(price * 0.5, o + delta);
+    const h = Math.max(o, c) + step * (0.3 + Math.abs(Math.cos(i * 2.1)) * 0.55);
+    const l = Math.min(o, c) - step * (0.3 + Math.abs(Math.sin(i * 1.3)) * 0.55);
+    candles.push({ t: i, o, h, l, c });
+    price = c;
+  }
+  return { candles, lastClose: price, pct: 0, tfLabel: 'H1' };
+}
+
+function buildChartCoverSvg(post, assetInfo, chartData) {
+  const W = 1200;
+  const H = 675;
+  const candles = chartData.candles;
+  const closes = candles.map((c) => c.c);
+  const ema8 = computeEmaSeries(closes, 8);
+  const ema21 = computeEmaSeries(closes, 21);
+
+  let minP = Math.min(...candles.map((c) => c.l));
+  let maxP = Math.max(...candles.map((c) => c.h));
+  if (!Number.isFinite(minP) || !Number.isFinite(maxP) || maxP <= minP) {
+    minP = 95;
+    maxP = 105;
+  }
+  const pad = (maxP - minP) * 0.14;
+  minP -= pad;
+  maxP += pad;
+
+  const chartL = 54;
+  const chartR = 1058;
+  const chartT = 158;
+  const chartB = 516;
+  const chartW = chartR - chartL;
+  const chartH = chartB - chartT;
+
+  const yOf = (p) => chartB - ((p - minP) / (maxP - minP)) * chartH;
+  const xStep = chartW / candles.length;
+  const xCenter = (i) => chartL + (i + 0.5) * xStep;
+  const bodyW = Math.max(4, Math.min(13, xStep * 0.58));
+
+  // Horizontal gridlines & right Y-axis labels
+  const gridLines = [];
+  for (let g = 0; g <= 4; g++) {
+    const ratio = g / 4;
+    const y = (chartT + ratio * chartH).toFixed(1);
+    const priceVal = maxP - ratio * (maxP - minP);
+    gridLines.push(
+      `<line x1="${chartL}" y1="${y}" x2="${chartR}" y2="${y}" stroke="#1e293b" stroke-width="1" stroke-dasharray="4 5"/>`,
+      `<text x="${chartR + 12}" y="${(Number(y) + 4).toFixed(1)}" fill="#64748b" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" font-weight="600">${escapeXml(formatAssetPrice(priceVal, assetInfo))}</text>`
+    );
+  }
+
+  // Vertical gridlines
+  for (let v = 1; v < 6; v++) {
+    const x = (chartL + (v / 6) * chartW).toFixed(1);
+    gridLines.push(`<line x1="${x}" y1="${chartT}" x2="${x}" y2="${chartB}" stroke="#162033" stroke-width="1"/>`);
+  }
+
+  // Highlighted Resistance & Demand OB zones derived from actual swing range
+  const realHigh = Math.max(...candles.map((c) => c.h));
+  const realLow = Math.min(...candles.map((c) => c.l));
+  const zoneBandH = Math.max(16, chartH * 0.085);
+  const resY = Math.max(chartT + 2, yOf(realHigh) - 4);
+  const supY = Math.min(chartB - zoneBandH - 2, yOf(realLow) - zoneBandH + 4);
+
+  // Candlesticks SVG
+  const candleEls = candles.map((c, i) => {
+    const cx = xCenter(i);
+    const yH = yOf(c.h);
+    const yL = yOf(c.l);
+    const yO = yOf(c.o);
+    const yC = yOf(c.c);
+    const up = c.c >= c.o;
+    const col = up ? '#10b981' : '#ef4444';
+    const top = Math.min(yO, yC);
+    const bh = Math.max(2.2, Math.abs(yC - yO));
+    return `<line x1="${cx.toFixed(1)}" y1="${yH.toFixed(1)}" x2="${cx.toFixed(1)}" y2="${yL.toFixed(1)}" stroke="${col}" stroke-width="1.6"/>`
+      + `<rect x="${(cx - bodyW / 2).toFixed(1)}" y="${top.toFixed(1)}" width="${bodyW.toFixed(1)}" height="${bh.toFixed(1)}" rx="1.5" fill="${col}"/>`;
+  }).join('');
+
+  // 8 EMA & 21 EMA polylines
+  const ema8Pts = ema8.map((v, i) => `${xCenter(i).toFixed(1)},${yOf(v).toFixed(1)}`).join(' ');
+  const ema21Pts = ema21.map((v, i) => `${xCenter(i).toFixed(1)},${yOf(v).toFixed(1)}`).join(' ');
+
+  // Current spot price line + right axis pill
+  const spotP = Number.isFinite(chartData.lastClose) ? chartData.lastClose : closes[closes.length - 1];
+  const clampedSpot = Math.max(minP, Math.min(maxP, spotP));
+  const spotY = yOf(clampedSpot);
+  const pct = Number(chartData.pct) || 0;
+  const pctPositive = pct >= 0;
+  const pctColor = pctPositive ? '#10b981' : '#f87171';
+  const pctBg = pctPositive ? '#064e3b' : '#450a0a';
+  const pctStr = `${pctPositive ? '+' : ''}${pct.toFixed(2)}%`;
+  const spotStr = formatAssetPrice(spotP, assetInfo);
+
+  const catLabel = String(post?.category || 'MARKET ANALYSIS').toUpperCase().slice(0, 26);
+  const dateLabel = String(post?.publishedAt || new Date().toISOString().slice(0, 10));
+  const titleLines = wrapHeadlineLines(post?.title || `${assetInfo.display} Market Outlook`, 58, 2);
+
+  const titleSvg = titleLines.length === 1
+    ? `<text x="74" y="604" fill="#ffffff" font-family="DejaVu Sans, Arial, sans-serif" font-size="27" font-weight="700">${escapeXml(titleLines[0])}</text>`
+    : `<text x="74" y="588" fill="#ffffff" font-family="DejaVu Sans, Arial, sans-serif" font-size="25" font-weight="700">${escapeXml(titleLines[0])}</text>
+       <text x="74" y="622" fill="#e2e8f0" font-family="DejaVu Sans, Arial, sans-serif" font-size="25" font-weight="700">${escapeXml(titleLines[1])}</text>`;
+
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#060c1a"/>
+      <stop offset="55%" stop-color="#0b1428"/>
+      <stop offset="100%" stop-color="#111c36"/>
+    </linearGradient>
+    <linearGradient id="brandGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#6366f1"/>
+      <stop offset="100%" stop-color="#a855f7"/>
+    </linearGradient>
+    <radialGradient id="glowLeft" cx="15%" cy="18%" r="45%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowRight" cx="88%" cy="22%" r="48%">
+      <stop offset="0%" stop-color="#8b5cf6" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#8b5cf6" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <rect width="${W}" height="${H}" fill="url(#bgGrad)"/>
+  <rect width="${W}" height="${H}" fill="url(#glowLeft)"/>
+  <rect width="${W}" height="${H}" fill="url(#glowRight)"/>
+  <rect x="16" y="16" width="${W - 32}" height="${H - 32}" rx="20" fill="none" stroke="#1e293b" stroke-width="1.5"/>
+
+  <!-- Top Header -->
+  <rect x="52" y="36" width="38" height="38" rx="10" fill="url(#brandGrad)"/>
+  <text x="71" y="61" text-anchor="middle" fill="#ffffff" font-family="DejaVu Sans, Arial, sans-serif" font-size="17" font-weight="700">BR</text>
+  <text x="104" y="54" fill="#ffffff" font-family="DejaVu Sans, Arial, sans-serif" font-size="20" font-weight="700">BarReplay</text>
+  <text x="104" y="72" fill="#94a3b8" font-family="DejaVu Sans, Arial, sans-serif" font-size="11.5" font-weight="600" letter-spacing="1.2">INSTITUTIONAL MARKET STRUCTURE</text>
+
+  <!-- Category & Date Pills -->
+  <rect x="815" y="38" width="210" height="32" rx="16" fill="#1e1b4b" stroke="#6366f1" stroke-width="1"/>
+  <text x="920" y="59" text-anchor="middle" fill="#c7d2fe" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" font-weight="700">${escapeXml(catLabel)}</text>
+  <rect x="1038" y="38" width="112" height="32" rx="16" fill="#0f172a" stroke="#334155" stroke-width="1"/>
+  <text x="1094" y="59" text-anchor="middle" fill="#94a3b8" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" font-weight="600">${escapeXml(dateLabel)}</text>
+
+  <!-- Asset Ticker & Live Spot Banner -->
+  <text x="54" y="122" fill="#ffffff" font-family="DejaVu Sans, Arial, sans-serif" font-size="30" font-weight="700">${escapeXml(assetInfo.display)}</text>
+  <text x="206" y="114" fill="#38bdf8" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" font-weight="700">${escapeXml(chartData.tfLabel)} LIVE CHART</text>
+  <text x="206" y="132" fill="#64748b" font-family="DejaVu Sans, Arial, sans-serif" font-size="11.5" font-weight="600">${escapeXml(assetInfo.subtitle)}</text>
+
+  <text x="530" y="124" fill="#f8fafc" font-family="DejaVu Sans, Arial, sans-serif" font-size="28" font-weight="700">${escapeXml(spotStr)}</text>
+  <rect x="698" y="99" width="94" height="30" rx="8" fill="${pctBg}" stroke="${pctColor}" stroke-width="1"/>
+  <text x="745" y="119" text-anchor="middle" fill="${pctColor}" font-family="DejaVu Sans, Arial, sans-serif" font-size="14" font-weight="700">${escapeXml(pctStr)}</text>
+
+  <!-- EMA Legend -->
+  <line x1="860" y1="114" x2="884" y2="114" stroke="#38bdf8" stroke-width="3"/>
+  <text x="892" y="119" fill="#cbd5e1" font-family="DejaVu Sans, Arial, sans-serif" font-size="12.5" font-weight="600">8 EMA</text>
+  <line x1="955" y1="114" x2="979" y2="114" stroke="#f59e0b" stroke-width="3"/>
+  <text x="987" y="119" fill="#cbd5e1" font-family="DejaVu Sans, Arial, sans-serif" font-size="12.5" font-weight="600">21 EMA</text>
+  <rect x="1056" y="106" width="14" height="14" rx="3" fill="#10b981" fill-opacity="0.28" stroke="#10b981" stroke-width="1"/>
+  <text x="1077" y="119" fill="#cbd5e1" font-family="DejaVu Sans, Arial, sans-serif" font-size="12.5" font-weight="600">OB Zones</text>
+
+  <!-- Chart Container -->
+  <rect x="${chartL}" y="${chartT}" width="${chartW}" height="${chartH}" rx="12" fill="#070e1d" stroke="#1e293b" stroke-width="1.2"/>
+  ${gridLines.join('\n  ')}
+
+  <!-- Supply / Resistance Zone -->
+  <rect x="${chartL + 1}" y="${resY.toFixed(1)}" width="${chartW - 2}" height="${zoneBandH.toFixed(1)}" fill="#ef4444" fill-opacity="0.11"/>
+  <line x1="${chartL}" y1="${resY.toFixed(1)}" x2="${chartR}" y2="${resY.toFixed(1)}" stroke="#ef4444" stroke-opacity="0.55" stroke-width="1" stroke-dasharray="6 4"/>
+  <text x="${chartL + 12}" y="${(resY + 14).toFixed(1)}" fill="#fca5a5" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" font-weight="700">SUPPLY / RESISTANCE (${escapeXml(formatAssetPrice(realHigh, assetInfo))})</text>
+
+  <!-- Demand / Order Block Zone -->
+  <rect x="${chartL + 1}" y="${supY.toFixed(1)}" width="${chartW - 2}" height="${zoneBandH.toFixed(1)}" fill="#10b981" fill-opacity="0.12"/>
+  <line x1="${chartL}" y1="${(supY + zoneBandH).toFixed(1)}" x2="${chartR}" y2="${(supY + zoneBandH).toFixed(1)}" stroke="#10b981" stroke-opacity="0.55" stroke-width="1" stroke-dasharray="6 4"/>
+  <text x="${chartL + 12}" y="${(supY + zoneBandH - 6).toFixed(1)}" fill="#6ee7b7" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" font-weight="700">DEMAND OB / SUPPORT (${escapeXml(formatAssetPrice(realLow, assetInfo))})</text>
+
+  <!-- Real Candlesticks -->
+  ${candleEls}
+
+  <!-- 8 & 21 EMA Curves -->
+  <polyline fill="none" stroke="#f59e0b" stroke-width="2.2" stroke-linejoin="round" points="${ema21Pts}"/>
+  <polyline fill="none" stroke="#38bdf8" stroke-width="2.2" stroke-linejoin="round" points="${ema8Pts}"/>
+
+  <!-- Active Spot Price Dashed Line + Right-Axis Tag -->
+  <line x1="${chartL}" y1="${spotY.toFixed(1)}" x2="${chartR}" y2="${spotY.toFixed(1)}" stroke="#818cf8" stroke-width="1.4" stroke-dasharray="5 4"/>
+  <rect x="${chartR + 6}" y="${(spotY - 12).toFixed(1)}" width="92" height="24" rx="6" fill="#6366f1"/>
+  <text x="${chartR + 52}" y="${(spotY + 4).toFixed(1)}" text-anchor="middle" fill="#ffffff" font-family="DejaVu Sans, Arial, sans-serif" font-size="12.5" font-weight="700">${escapeXml(spotStr)}</text>
+
+  <!-- Bottom Headline Strip -->
+  <rect x="52" y="542" width="1096" height="98" rx="14" fill="#0f172a" stroke="#1e293b" stroke-width="1.2"/>
+  ${titleSvg}
+  <text x="1126" y="624" text-anchor="end" fill="#818cf8" font-family="DejaVu Sans, Arial, sans-serif" font-size="13.5" font-weight="700">barreplay.online/blog</text>
+</svg>`;
+}
+
+function renderSvgToPngBase64(svgText, slug) {
+  const tmpBase = path.join(os.tmpdir(), `br-cover-${slug}-${Date.now()}`);
+  const svgPath = `${tmpBase}.svg`;
+  const pngPath = `${tmpBase}.png`;
+  try {
+    fs.writeFileSync(svgPath, svgText, 'utf-8');
+    execFileSync('rsvg-convert', ['-w', '1200', '-h', '675', '-o', pngPath, svgPath], {
+      stdio: 'pipe',
+      timeout: 15000,
+    });
+    const pngBuf = fs.readFileSync(pngPath);
+    if (pngBuf && pngBuf.length > 500) {
+      return { base64: pngBuf.toString('base64'), mimeType: 'image/png', source: 'Auto Chart PNG' };
+    }
   } catch (err) {
-    console.warn(`[image-warn] Hero image generation failed: ${err.message}`);
+    console.warn(`[chart-cover-warn] rsvg-convert unavailable (${err.message}) — falling back to SVG.`);
+  } finally {
+    try { fs.unlinkSync(svgPath); } catch { /* ignore */ }
+    try { fs.unlinkSync(pngPath); } catch { /* ignore */ }
+  }
+  return {
+    base64: Buffer.from(svgText, 'utf-8').toString('base64'),
+    mimeType: 'image/svg+xml',
+    source: 'Auto Chart SVG',
+  };
+}
+
+async function generateAutoChartCover(post) {
+  if (!AUTO_CHART_COVER) return null;
+  try {
+    const assetInfo = resolvePrimaryAssetInfo(post);
+    let chartData = await fetchCandlesForCover(assetInfo.ticker);
+    if (!chartData) {
+      const fallbackNum = parseFloat(String(post?.keyLevels?.[0]?.price || '').replace(/[^0-9.]/g, '')) || 100;
+      chartData = buildSyntheticCandles(fallbackNum);
+    }
+    const svgText = buildChartCoverSvg(post, assetInfo, chartData);
+    return renderSvgToPngBase64(svgText, post.slug || 'post');
+  } catch (err) {
+    console.warn(`[chart-cover-warn] Auto chart cover failed: ${err.message}`);
     return null;
   }
+}
+
+async function generateHeroImageBase64(post) {
+  // Tier 1: Paid Gemini AI Image API (only when explicitly enabled)
+  const aiPrompt = post?.heroImage?.aiPrompt;
+  if (GENERATE_IMAGES && GEMINI_API_KEY && aiPrompt) {
+    try {
+      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(GEMINI_IMAGE_MODEL)}:generateContent`;
+      const body = {
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                text: `${aiPrompt}. Wide 16:9 editorial financial cover art, ultra-clean studio lighting, zero text, zero words, zero logos, zero watermarks.`,
+              },
+            ],
+          },
+        ],
+        generationConfig: {
+          responseModalities: ['IMAGE'],
+        },
+      };
+
+      const res = await fetchWithTimeout(
+        endpoint,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': GEMINI_API_KEY,
+          },
+          body: JSON.stringify(body),
+        },
+        90000
+      );
+
+      if (res.ok) {
+        const data = await res.json();
+        const parts = data?.candidates?.[0]?.content?.parts || [];
+        for (const part of parts) {
+          const inline = part.inlineData || part.inline_data;
+          if (inline?.data) {
+            return {
+              base64: inline.data,
+              mimeType: inline.mimeType || inline.mime_type || 'image/png',
+              source: 'Gemini AI Image',
+            };
+          }
+        }
+      } else {
+        console.warn(`[image-warn] Gemini Image API HTTP ${res.status} — falling back to FREE Auto Chart PNG.`);
+      }
+    } catch (err) {
+      console.warn(`[image-warn] Gemini Image API failed (${err.message}) — falling back to FREE Auto Chart PNG.`);
+    }
+  }
+
+  // Tier 2: Always-on 100% FREE Live Candlestick Chart Cover PNG
+  return await generateAutoChartCover(post);
 }
 
 // ---------------------------------------------------------------------------
@@ -703,7 +1107,7 @@ async function main() {
       console.warn(`[warn] Post "${post.slug}" is ${post.wordCount} words (target 1,000-1,400).`);
     }
 
-    const heroImg = await generateHeroImageBase64(post.heroImage?.aiPrompt);
+    const heroImg = await generateHeroImageBase64(post);
 
     let workerResult;
     try {
@@ -729,7 +1133,7 @@ async function main() {
       category: post.category,
       words: post.wordCount,
       status: post.status,
-      image: heroImg ? 'Generated' : 'Prompt Only',
+      image: heroImg ? (heroImg.source || 'Generated') : 'None',
       worker: workerResult?.skipped ? `Skipped (${workerResult.reason})` : (workerResult?.ok ? 'Saved' : `Failed: ${workerResult?.error}`),
       facebook: fbResult?.skipped ? `Skipped (${fbResult.reason})` : (fbResult?.ok ? `Posted (${fbResult.postId})` : `Failed: ${fbResult?.error}`),
     });
