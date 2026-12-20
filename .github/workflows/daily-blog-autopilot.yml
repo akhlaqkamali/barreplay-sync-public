@@ -39,7 +39,7 @@ on:
         default: false
         type: boolean
       generate_images:
-        description: 'Generate 16:9 AI hero images via Gemini Image API (requires paid billing)'
+        description: 'Use paid Gemini AI Image API (unchecked = FREE auto live-chart PNG cover)'
         required: false
         default: false
         type: boolean
@@ -75,6 +75,11 @@ jobs:
         with:
           node-version: '20'
 
+      - name: Install free SVG-to-PNG renderer (for auto chart covers)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq librsvg2-bin fonts-dejavu-core
+
       - name: Run BarReplay Blog Autopilot
         env:
           # Core secrets (encrypted & hidden by GitHub even in public repos)
@@ -99,6 +104,7 @@ jobs:
           MARKET_FOCUS: ${{ github.event.inputs.market_focus || 'all' }}
           POST_TO_FACEBOOK: ${{ github.event.inputs.post_to_facebook || vars.DAILY_POST_TO_FB || 'false' }}
           GENERATE_IMAGES: ${{ github.event.inputs.generate_images || vars.DAILY_GENERATE_IMAGES || 'false' }}
+          AUTO_CHART_COVER: ${{ vars.AUTO_CHART_COVER || 'true' }}
           CUSTOM_TOPIC: ${{ github.event.inputs.custom_topic || '' }}
           DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
         run: |
