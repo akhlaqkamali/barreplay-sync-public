@@ -1,0 +1,105 @@
+name: BarReplay Daily Blog & Facebook Autopilot
+
+on:
+  schedule:
+    # Runs Monday-Friday at 06:00 UTC (ahead of London Open)
+    - cron: '0 6 * * 1-5'
+  workflow_dispatch:
+    inputs:
+      count:
+        description: 'Number of blog posts to generate (1-3)'
+        required: false
+        default: '3'
+        type: choice
+        options:
+          - '1'
+          - '2'
+          - '3'
+      publish_mode:
+        description: 'Save as draft (review first) or publish live immediately'
+        required: false
+        default: 'draft'
+        type: choice
+        options:
+          - draft
+          - published
+      market_focus:
+        description: 'Market focus for this batch'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - gold_forex
+          - indices
+          - crypto
+      post_to_facebook:
+        description: 'Auto-post to Facebook Page (only runs when publish_mode=published)'
+        required: false
+        default: false
+        type: boolean
+      generate_images:
+        description: 'Generate 16:9 AI hero images via Gemini Image API (requires paid billing)'
+        required: false
+        default: false
+        type: boolean
+      custom_topic:
+        description: 'Optional custom topic override (leave blank for automatic live news & seasonality)'
+        required: false
+        default: ''
+      dry_run:
+        description: 'Test generation without posting to Cloudflare or Facebook'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: barreplay-daily-blog
+  cancel-in-progress: false
+
+jobs:
+  generate_and_publish:
+    name: Generate & Publish Daily Blog Batch
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Run BarReplay Blog Autopilot
+        env:
+          # Core secrets (encrypted & hidden by GitHub even in public repos)
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          BARREPLAY_API_URL: ${{ secrets.BARREPLAY_API_URL || 'https://barreplay.online' }}
+          SYNC_SECRET: ${{ secrets.SYNC_SECRET }}
+
+          # Optional overrides (set as Repo Variables if needed)
+          BLOG_POST_ENDPOINT: ${{ vars.BLOG_POST_ENDPOINT || '/api/sync/blog' }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.8-flash' }}
+          GEMINI_IMAGE_MODEL: ${{ vars.GEMINI_IMAGE_MODEL || 'gemini-3.1-flash-lite-image' }}
+          GEMINI_USE_SEARCH: ${{ vars.GEMINI_USE_SEARCH || '0' }}
+
+          # Facebook Page secrets (optional until ready)
+          FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
+          FB_PAGE_ACCESS_TOKEN: ${{ secrets.FB_PAGE_ACCESS_TOKEN }}
+          FB_GRAPH_VERSION: 'v26.0'
+
+          # Run parameters (schedule uses safe defaults; manual dispatch uses inputs)
+          POST_COUNT: ${{ github.event.inputs.count || vars.DAILY_POST_COUNT || '3' }}
+          PUBLISH_MODE: ${{ github.event.inputs.publish_mode || vars.DAILY_PUBLISH_MODE || 'draft' }}
+          MARKET_FOCUS: ${{ github.event.inputs.market_focus || 'all' }}
+          POST_TO_FACEBOOK: ${{ github.event.inputs.post_to_facebook || vars.DAILY_POST_TO_FB || 'false' }}
+          GENERATE_IMAGES: ${{ github.event.inputs.generate_images || vars.DAILY_GENERATE_IMAGES || 'false' }}
+          CUSTOM_TOPIC: ${{ github.event.inputs.custom_topic || '' }}
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+        run: |
+          node scripts/generate-daily-blog.mjs
