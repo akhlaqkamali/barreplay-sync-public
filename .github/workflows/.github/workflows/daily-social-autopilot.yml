@@ -1,0 +1,90 @@
+name: BarReplay Daily Social Media Autopilot
+
+on:
+  schedule:
+    # Runs daily (Mon-Sun) at 06:30 UTC (11:30 AM PKT) — 30 min after blog autopilot
+    - cron: '30 6 * * *'
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: 'Target social platform(s)'
+        required: false
+        default: 'facebook'
+        type: choice
+        options:
+          - all
+          - facebook
+          - instagram
+          - x
+      slug:
+        description: 'Optional existing blog slug to share (leave blank to share the latest post)'
+        required: false
+        default: ''
+      custom_topic:
+        description: 'Optional custom topic / caption angle override'
+        required: false
+        default: ''
+      dry_run:
+        description: 'Preview social posts without publishing to any platform'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: barreplay-daily-social
+  cancel-in-progress: false
+
+jobs:
+  publish_social_media:
+    name: Publish to Social Media
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install free SVG-to-PNG renderer (for fallback chart graphics)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq librsvg2-bin fonts-dejavu-core
+
+      - name: Run BarReplay Social Media Autopilot
+        env:
+          # Core & blog lookup
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          BARREPLAY_API_URL: ${{ secrets.BARREPLAY_API_URL || 'https://barreplay.online' }}
+          SYNC_SECRET: ${{ secrets.SYNC_SECRET }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.8-flash' }}
+
+          # Facebook Page (already configured)
+          FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
+          FB_PAGE_ACCESS_TOKEN: ${{ secrets.FB_PAGE_ACCESS_TOKEN }}
+          FB_GRAPH_VERSION: 'v26.0'
+
+          # Instagram (optional — add secrets when ready)
+          IG_BUSINESS_ACCOUNT_ID: ${{ secrets.IG_BUSINESS_ACCOUNT_ID }}
+          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN || secrets.FB_PAGE_ACCESS_TOKEN }}
+
+          # X / Twitter API v2 (optional — add secrets when ready)
+          X_API_KEY: ${{ secrets.X_API_KEY }}
+          X_API_SECRET: ${{ secrets.X_API_SECRET }}
+          X_ACCESS_TOKEN: ${{ secrets.X_ACCESS_TOKEN }}
+          X_ACCESS_TOKEN_SECRET: ${{ secrets.X_ACCESS_TOKEN_SECRET }}
+
+          # Run parameters
+          SOCIAL_CHANNEL: ${{ github.event.inputs.channel || vars.DAILY_SOCIAL_CHANNEL || 'facebook' }}
+          TARGET_SLUG: ${{ github.event.inputs.slug || '' }}
+          CUSTOM_TOPIC: ${{ github.event.inputs.custom_topic || '' }}
+          POST_TO_FACEBOOK: ${{ vars.DAILY_POST_TO_FB || 'true' }}
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+        run: |
+          node scripts/generate-daily-social.mjs
