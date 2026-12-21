@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 /**
- * BarReplay Daily Social Media Autopilot
+ * BarReplay Daily Social Media Autopilot (v2.0 — Multi-Model Fallback + Market-Aware Hashtags)
  * Zero-dependency Node 20+ script for GitHub Actions -> Facebook Page / Instagram / X.
  *
  * Features:
  *   - Independent of blog generation (shares the latest published post or TARGET_SLUG)
- *   - Automatic retries with exponential backoff on Gemini, Facebook, Instagram, and X calls
+ *   - Automatic Gemini model fallback chain on HTTP 503 / 429 / 404 + safe templated fallback copy
+ *   - Market-aware hashtags (Gold / Forex / Crypto / Indices) and clean UTF-8 copy
  *   - Supports Facebook photo + first-comment blog link (for better organic reach)
  */
 
@@ -17,7 +18,25 @@ import fs from 'node:fs';
 // ---------------------------------------------------------------------------
 const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
 const GEMINI_MODEL = (process.env.GEMINI_MODEL || 'gemini-3.8-flash').trim();
+const GEMINI_FALLBACK_ENV = (process.env.GEMINI_FALLBACK_MODELS || '').trim();
 const BARREPLAY_API_URL = (process.env.BARREPLAY_API_URL || 'https://barreplay.online').trim().replace(/\/+$/, '');
+
+const DEFAULT_FALLBACK_MODELS = [
+  GEMINI_MODEL,
+  'gemini-4-hydrogen',
+  'gemini-3.5-flash-lite',
+  'gemini-3.6-flash',
+  'gemini-3-flash-preview',
+];
+
+const GEMINI_MODEL_CHAIN = Array.from(
+  new Set(
+    (GEMINI_FALLBACK_ENV
+      ? [GEMINI_MODEL, ...GEMINI_FALLBACK_ENV.split(',').map((s) => s.trim())]
+      : DEFAULT_FALLBACK_MODELS
+    ).filter(Boolean)
+  )
+);
 
 const FB_PAGE_ID = (process.env.FB_PAGE_ID || '').trim();
 const FB_PAGE_ACCESS_TOKEN = (process.env.FB_PAGE_ACCESS_TOKEN || '').trim();
@@ -54,7 +73,7 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 25000) {
       ...options,
       signal: controller.signal,
       headers: {
-        'User-Agent': 'BarReplay-Social-Autopilot/1.0 (+https://barreplay.online)',
+        'User-Agent': 'BarReplay-Social-Autopilot/2.0 (+https://barreplay.online)',
         ...(options.headers || {}),
       },
     });
@@ -95,6 +114,36 @@ function extractJsonBlock(text) {
   return JSON.parse(candidate.slice(firstBrace, lastBrace + 1));
 }
 
+function getDefaultHashtags(category, title = '') {
+  const hay = `${category} ${title}`.toLowerCase();
+  if (/\b(gold|xauusd|xau|silver)\b/.test(hay)) {
+    return ['#XAUUSD', '#GoldTrading', '#PriceAction', '#Backtesting', '#BarReplay'];
+  }
+  if (/\b(btc|eth|crypto|bitcoin|ethereum)\b/.test(hay)) {
+    return ['#BTCUSD', '#CryptoTrading', '#PriceAction', '#Backtesting', '#BarReplay'];
+  }
+  if (/\b(us100|nas100|nasdaq|us30|us500|indices|spx)\b/.test(hay)) {
+    return ['#US100', '#NAS100', '#IndicesTrading', '#Backtesting', '#BarReplay'];
+  }
+  return ['#ForexTrading', '#EURUSD', '#PriceAction', '#Backtesting', '#BarReplay'];
+}
+
+function buildFallbackCopy(post) {
+  const tags = getDefaultHashtags(post.category, post.title);
+  const tagLine = tags.join(' ');
+  return {
+    facebook: {
+      hook: post.title,
+      body: post.excerpt || 'Fresh market breakdown, key price levels, and backtesting notes now live on BarReplay.',
+      engagementQuestion: 'Which level are you watching on the next session?',
+      cta: 'Read the full breakdown & key levels on BarReplay',
+      hashtags: tags,
+    },
+    instagramCaption: `${post.title}\n\n${post.excerpt}\n\nRead the full chart breakdown at barreplay.online/blog\n\n${tagLine}`,
+    xText: `${post.title}\n\nFull breakdown & key levels: ${post.url}\n\n${tags[0]} #BarReplay`.slice(0, 275),
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Step 1: Load Target Blog Post (Latest Published or Specific Slug)
 // ---------------------------------------------------------------------------
@@ -114,9 +163,9 @@ async function fetchTargetBlogPost() {
 
     return {
       slug: TARGET_SLUG,
-      title: (titleM ? titleM[1] : TARGET_SLUG).replace(/\s*—\s*BarReplay Blog$/i, '').trim(),
+      title: (titleM ? titleM[1] : TARGET_SLUG).replace(/\s*[—–-]\s*BarReplay(?:\s+Blog)?$/i, '').trim(),
       excerpt: descM ? descM[1].trim() : '',
-      category: 'Market Structure',
+      category: 'Market Analysis',
       url: blogUrl,
       imageUrl: imgM ? imgM[1].trim() : `${BARREPLAY_API_URL}/blog/img/${TARGET_SLUG}.png`,
     };
@@ -161,23 +210,14 @@ async function fetchTargetBlogPost() {
 }
 
 // ---------------------------------------------------------------------------
-// Step 2: Generate Platform-Specific Copy via Gemini (with Retries)
+// Step 2: Generate Platform-Specific Copy via Gemini (Multi-Model Fallback)
 // ---------------------------------------------------------------------------
 async function generateSocialCopy(post) {
   if (!GEMINI_API_KEY) {
-    return {
-      facebook: {
-        hook: post.title,
-        body: post.excerpt || 'Fresh institutional market breakdown, key levels, and backtesting notes now live on BarReplay.',
-        engagementQuestion: 'Which level are you watching on the next session?',
-        cta: 'Read the full breakdown & key levels on BarReplay',
-        hashtags: ['#ForexTrading', '#XAUUSD', '#PriceAction', '#Backtesting', '#BarReplay'],
-      },
-      instagramCaption: `${post.title}\n\n${post.excerpt}\n\nRead the full chart breakdown at barreplay.online/blog\n\n#ForexTrading #XAUUSD #PriceAction #Backtesting #BarReplay`,
-      xText: `${post.title}\n\nFull breakdown & key levels: ${post.url}\n\n#Forex #XAUUSD #BarReplay`.slice(0, 275),
-    };
+    return { copy: buildFallbackCopy(post), modelUsed: 'template-fallback' };
   }
 
+  const defaultTags = getDefaultHashtags(post.category, post.title);
   const customLine = CUSTOM_TOPIC ? `\nCUSTOM ANGLE: ${CUSTOM_TOPIC}\n` : '';
   const prompt = `You are a social media strategist for BarReplay (https://barreplay.online).
 Write punchy, copyright-safe, high-retention social media posts promoting this article:
@@ -194,44 +234,80 @@ RETURN ONLY VALID JSON:
     "body": "3-4 short scannable bullet points (no markdown links)",
     "engagementQuestion": "1 short question to invite comments",
     "cta": "Read the full breakdown & key levels on BarReplay",
-    "hashtags": ["#ForexTrading", "#XAUUSD", "#PriceAction", "#Backtesting", "#BarReplay"]
+    "hashtags": ${JSON.stringify(defaultTags)}
   },
-  "instagramCaption": "Clean IG caption (under 1,800 chars) with short lines + 6-8 hashtags",
+  "instagramCaption": "Clean IG caption (under 1,800 chars) with short lines + 6-8 relevant hashtags",
   "xText": "Sharp X/Twitter post STRICTLY under 260 characters including the URL ${post.url} and 2 hashtags"
 }`;
 
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(GEMINI_MODEL)}:generateContent`;
-
-  return await withRetries(`Gemini social copy (${GEMINI_MODEL})`, async () => {
-    const res = await fetchWithTimeout(
-      endpoint,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': GEMINI_API_KEY,
-        },
-        body: JSON.stringify({
-          contents: [{ role: 'user', parts: [{ text: prompt }] }],
-          generationConfig: {
-            temperature: 0.7,
-            maxOutputTokens: 2048,
-            responseMimeType: 'application/json',
+  let lastErr = null;
+  for (const model of GEMINI_MODEL_CHAIN) {
+    const attemptsPerModel = Math.min(2, MAX_RETRIES);
+    for (let attempt = 1; attempt <= attemptsPerModel; attempt++) {
+      try {
+        const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+        const res = await fetchWithTimeout(
+          endpoint,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-goog-api-key': GEMINI_API_KEY,
+            },
+            body: JSON.stringify({
+              contents: [{ role: 'user', parts: [{ text: prompt }] }],
+              generationConfig: {
+                temperature: 0.7,
+                maxOutputTokens: 2048,
+                responseMimeType: 'application/json',
+              },
+            }),
           },
-        }),
-      },
-      90000
-    );
+          90000
+        );
 
-    const rawText = await res.text();
-    if (!res.ok) {
-      throw new Error(`Gemini HTTP ${res.status}: ${rawText.slice(0, 300)}`);
+        const rawText = await res.text();
+        if (res.ok) {
+          const data = JSON.parse(rawText);
+          const outText = (data?.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('\n').trim();
+          if (!outText) throw new Error(`Gemini (${model}) returned empty social copy.`);
+          const parsedCopy = extractJsonBlock(outText);
+          if (model !== GEMINI_MODEL_CHAIN[0]) {
+            console.log(`[social] Succeeded via fallback model: ${model}`);
+          }
+          return { copy: parsedCopy, modelUsed: model };
+        }
+
+        lastErr = new Error(`Gemini HTTP ${res.status} (${model}): ${rawText.slice(0, 300)}`);
+        if (res.status === 503 || res.status === 429) {
+          console.warn(`[social] ${model} returned HTTP ${res.status} (attempt ${attempt}/${attemptsPerModel}).`);
+          if (attempt < attemptsPerModel) {
+            await sleep(8000);
+            continue;
+          }
+          console.warn(`[social] Switching from ${model} to next fallback model...`);
+          break;
+        }
+        if (res.status === 404 || res.status === 400) {
+          console.warn(`[social] ${model} unavailable (HTTP ${res.status}). Moving to next fallback model...`);
+          break;
+        }
+        throw lastErr;
+      } catch (err) {
+        lastErr = err;
+        const msg = err?.message || String(err);
+        if (attempt < attemptsPerModel) {
+          console.warn(`[retry] Gemini social (${model}) attempt ${attempt}/${attemptsPerModel} failed (${msg}). Retrying in 6s...`);
+          await sleep(6000);
+        } else {
+          console.warn(`[social] ${model} exhausted (${msg}). Trying next fallback model...`);
+        }
+      }
     }
-    const data = JSON.parse(rawText);
-    const outText = (data?.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('\n').trim();
-    if (!outText) throw new Error('Gemini returned empty social copy.');
-    return extractJsonBlock(outText);
-  }, MAX_RETRIES, 5000);
+  }
+
+  console.warn(`[social] All Gemini models unavailable (${lastErr?.message || 'unknown error'}). Using clean templated fallback copy so post still publishes.`);
+  return { copy: buildFallbackCopy(post), modelUsed: 'template-fallback' };
 }
 
 // ---------------------------------------------------------------------------
@@ -244,7 +320,10 @@ async function publishFacebook(post, fb) {
     return { ok: false, skipped: true, reason: 'Missing FB_PAGE_ID or FB_PAGE_ACCESS_TOKEN' };
   }
 
-  const hashtags = Array.isArray(fb?.hashtags) ? fb.hashtags.join(' ') : '#ForexTrading #BarReplay';
+  const hashtags = Array.isArray(fb?.hashtags)
+    ? fb.hashtags.join(' ')
+    : getDefaultHashtags(post.category, post.title).join(' ');
+
   const caption = [
     fb?.hook || post.title,
     '',
@@ -282,7 +361,7 @@ async function publishFacebook(post, fb) {
   if (postId && post.imageUrl) {
     await withRetries('Facebook 1st comment link', async () => {
       const commentParams = new URLSearchParams({
-        message: `Full chart levels, fundamentals & backtest guide: ${post.url}`,
+        message: `Full chart levels, structure & backtest breakdown: ${post.url}`,
         access_token: FB_PAGE_ACCESS_TOKEN,
       });
       const res = await fetchWithTimeout(
@@ -418,12 +497,12 @@ async function publishX(post, xText) {
 // ---------------------------------------------------------------------------
 async function main() {
   const todayIso = new Date().toISOString().slice(0, 10);
-  console.log(`[social] Starting Social Media Autopilot (${todayIso} | channel=${SOCIAL_CHANNEL} | slug=${TARGET_SLUG || 'latest'} | dryRun=${DRY_RUN})`);
+  console.log(`[social] Starting Social Media Autopilot (${todayIso} | channel=${SOCIAL_CHANNEL} | slug=${TARGET_SLUG || 'latest'} | dryRun=${DRY_RUN} | models=${GEMINI_MODEL_CHAIN.join(' -> ')})`);
 
   const post = await fetchTargetBlogPost();
   console.log(`[social] Target article: "${post.title}" (${post.url})`);
 
-  const copy = await generateSocialCopy(post);
+  const { copy, modelUsed } = await generateSocialCopy(post);
   const runAll = SOCIAL_CHANNEL === 'all';
   const results = [];
 
@@ -447,7 +526,7 @@ async function main() {
     const md = [
       `## BarReplay Social Media Autopilot (${todayIso})`,
       `- **Post:** [${post.title}](${post.url})`,
-      `- **Channel:** \`${SOCIAL_CHANNEL}\` | **Dry Run:** \`${DRY_RUN}\``,
+      `- **Model Used:** \`${modelUsed}\` | **Channel:** \`${SOCIAL_CHANNEL}\` | **Dry Run:** \`${DRY_RUN}\``,
       '',
       '| Platform | Result |',
       '| :--- | :--- |',
