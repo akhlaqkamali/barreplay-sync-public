@@ -1,0 +1,101 @@
+name: BarReplay Daily Blog Autopilot
+
+on:
+  schedule:
+    # Runs daily (Mon-Sun) at 06:00 UTC (11:00 AM PKT)
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+    inputs:
+      count:
+        description: 'Number of blog posts to generate (1-3)'
+        required: false
+        default: '1'
+        type: choice
+        options:
+          - '1'
+          - '2'
+          - '3'
+      publish_mode:
+        description: 'Save as draft (review first) or publish live immediately'
+        required: false
+        default: 'published'
+        type: choice
+        options:
+          - draft
+          - published
+      market_focus:
+        description: 'Market focus for this batch'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - gold_forex
+          - indices
+          - crypto
+      generate_images:
+        description: 'Use paid Gemini AI Image API (unchecked = FREE auto live-chart PNG cover)'
+        required: false
+        default: false
+        type: boolean
+      custom_topic:
+        description: 'Optional custom topic override (leave blank for automatic live news & seasonality)'
+        required: false
+        default: ''
+      dry_run:
+        description: 'Test generation without posting to Cloudflare'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: barreplay-daily-blog
+  cancel-in-progress: false
+
+jobs:
+  generate_and_publish_blog:
+    name: Generate & Publish Daily Blog
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install free SVG-to-PNG renderer (for auto chart covers)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq librsvg2-bin fonts-dejavu-core
+
+      - name: Run BarReplay Blog Autopilot
+        env:
+          # Core secrets
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          BARREPLAY_API_URL: ${{ secrets.BARREPLAY_API_URL || 'https://barreplay.online' }}
+          SYNC_SECRET: ${{ secrets.SYNC_SECRET }}
+
+          # Optional overrides
+          BLOG_POST_ENDPOINT: ${{ vars.BLOG_POST_ENDPOINT || '/api/sync/blog' }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.8-flash' }}
+          GEMINI_IMAGE_MODEL: ${{ vars.GEMINI_IMAGE_MODEL || 'gemini-3.1-flash-lite-image' }}
+          GEMINI_USE_SEARCH: ${{ vars.GEMINI_USE_SEARCH || '0' }}
+
+          # Blog-only run parameters (social posting is handled by daily-social-autopilot.yml)
+          POST_COUNT: ${{ github.event.inputs.count || vars.DAILY_POST_COUNT || '1' }}
+          PUBLISH_MODE: ${{ github.event.inputs.publish_mode || vars.DAILY_PUBLISH_MODE || 'published' }}
+          MARKET_FOCUS: ${{ github.event.inputs.market_focus || 'all' }}
+          POST_TO_FACEBOOK: 'false'
+          GENERATE_IMAGES: ${{ github.event.inputs.generate_images || vars.DAILY_GENERATE_IMAGES || 'false' }}
+          AUTO_CHART_COVER: ${{ vars.AUTO_CHART_COVER || 'true' }}
+          CUSTOM_TOPIC: ${{ github.event.inputs.custom_topic || '' }}
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+        run: |
+          node scripts/generate-daily-blog.mjs
