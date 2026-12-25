@@ -1,6 +1,14 @@
 #!/usr/bin/env python3
 """
-BarReplay V3.3.0 — Hardened Monthly Binary (.bin.gz) + Multi-Year 1h Context -> Cloudflare R2 Sync
+BarReplay V3.3.1 — Hardened Monthly Binary (.bin.gz) + Multi-Year 1h Context -> Cloudflare R2 Sync
+Updates in V3.3.1:
+- True day-level skip resilience: if one or more days in a month fail (timeout, 503, corrupt .bi5, or
+  unexpected worker exception), ONLY those failed day(s) are skipped while all remaining days of the month
+  continue fetching, merge onto existing R2 bars (preserving prior bars for skipped days), and upload to R2
+  whenever ANY bars are added OR modified (including OHLCV / volume-only refreshes during backfills)
+- Machine-readable failure summary lines ([FAILED_MONTH] / [RETRY_MONTHS]) with full failed-day lists
+  (no 6-day truncation) and automatic GitHub Actions Step Summary reporting, while returning exit code 1
+  when any day/month fails so partial months remain visibly flagged for targeted retry
 Updates in V3.3.0:
 - Automatic 1-month pre-lookback 1m chunk (SYNC_PRE_M1_MONTHS, default 1) before each symbol's earliest
   synced year (e.g. syncing 2026 automatically ensures 2025-12 1m exists so January sessions always have
@@ -460,20 +468,53 @@ def parse_months_input(
 # --- BRB1 Gzipped Binary Codec (Matches auth.js unpackBrb1Bars Exactly) ---
 # Header (16 bytes LE): <4sBBHII = ("BRB1", version=1, digits, flags[0=M1,1=H1], scale, count)
 # Record (24 bytes LE): <6I = (time_utc, open*scale, high*scale, low*scale, close*scale, volume)
+def compute_brb1_scale(bars: BarMap, digits: int) -> Tuple[int, int]:
+    dig = max(0, min(8, int(digits)))
+    max_px = 0.0
+    for _o, h, _l, _c, _v in bars.values():
+        if h > max_px:
+            max_px = h
+    while dig > 0 and max_px * (10 ** dig) > 4_000_000_000:
+        dig -= 1
+    return dig, 10 ** dig
+
+
+def count_bar_diffs(existing_bars: BarMap, merged_bars: BarMap, digits: int) -> Tuple[int, int]:
+    """
+    Returns (added_bars, modified_bars) comparing exact BRB1-quantized OHLCV tuples so
+    volume-only updates or price fixes are detected accurately without float-rounding noise.
+    """
+    if not merged_bars:
+        return 0, 0
+    if not existing_bars:
+        return len(merged_bars), 0
+
+    _dig, scale = compute_brb1_scale(merged_bars, digits)
+    added = 0
+    modified = 0
+    for ts, (o2, h2, l2, c2, v2) in merged_bars.items():
+        prev = existing_bars.get(ts)
+        if prev is None:
+            added += 1
+            continue
+        o1, h1, l1, c1, v1 = prev
+        if (
+            min(0xFFFFFFFF, max(0, int(v1))) != min(0xFFFFFFFF, max(0, int(v2)))
+            or max(0, int(round(o1 * scale))) != max(0, int(round(o2 * scale)))
+            or max(0, int(round(h1 * scale))) != max(0, int(round(h2 * scale)))
+            or max(0, int(round(l1 * scale))) != max(0, int(round(l2 * scale)))
+            or max(0, int(round(c1 * scale))) != max(0, int(round(c2 * scale)))
+        ):
+            modified += 1
+    return added, modified
+
+
 def pack_brb1_gz(bars: BarMap, digits: int, is_h1: bool = False) -> Tuple[bytes, int, int, int]:
     sorted_ts = sorted(bars.keys())
     if not sorted_ts:
         return b"", 0, 0, 0
 
-    dig = max(0, min(8, int(digits)))
-    max_px = 0.0
-    for ts in sorted_ts:
-        _o, h, _l, _c, _v = bars[ts]
-        if h > max_px:
-            max_px = h
-    while dig > 0 and max_px * (10 ** dig) > 4_000_000_000:
-        dig -= 1
-    scale = 10 ** dig
+    dig, scale = compute_brb1_scale(bars, digits)
     flags = 1 if is_h1 else 0
 
     buf = bytearray(16 + len(sorted_ts) * 24)
@@ -818,6 +859,7 @@ def fetch_dukascopy_m1_days(
     days_list: List[datetime.date],
     limiter: RateLimiter,
 ) -> Tuple[BarMap, List[Tuple[datetime.date, str]]]:
+    """Fetches each day independently; any single-day failure is isolated so all remaining days still complete."""
     duka_sym, scale, _digits, is_247, _bin_sym, min_px, max_px = get_symbol_spec(symbol)
     vol_mult = get_duka_vol_multiplier(symbol)
     target_days = sorted({d for d in days_list if is_247 or d.weekday() != 5})
@@ -833,7 +875,13 @@ def fetch_dukascopy_m1_days(
         }
         for fut in concurrent.futures.as_completed(fut_map):
             day = fut_map[fut]
-            rows, ok, err = fut.result()
+            try:
+                rows, ok, err = fut.result()
+            except Exception as exc:
+                err_msg = f"unexpected worker error: {exc.__class__.__name__}: {exc}"
+                print(f"  [duka-fail] {duka_sym} {day.isoformat()}: {err_msg}", file=sys.stderr)
+                failed.append((day, err_msg))
+                continue
             if not ok:
                 failed.append((day, err))
             else:
@@ -864,7 +912,13 @@ def fetch_dukascopy_h1_months(
         }
         for fut in concurrent.futures.as_completed(fut_map):
             ym_t = fut_map[fut]
-            rows, ok, err = fut.result()
+            try:
+                rows, ok, err = fut.result()
+            except Exception as exc:
+                err_msg = f"unexpected worker error: {exc.__class__.__name__}: {exc}"
+                print(f"  [duka-fail] {duka_sym} {ym_t[0]}-{ym_t[1]:02d} (H1): {err_msg}", file=sys.stderr)
+                failed.append((ym_t, err_msg))
+                continue
             if not ok:
                 failed.append((ym_t, err))
             else:
@@ -1150,6 +1204,30 @@ def build_symbol_month_plan(
     return sorted(plan_set), anchor_year
 
 
+def append_github_step_summary(
+    status: str,
+    summary: str,
+    failed_month_records: List[Tuple[str, List[str], bool]],
+) -> None:
+    gh_sum = (os.environ.get("GITHUB_STEP_SUMMARY") or "").strip()
+    if not gh_sum:
+        return
+    try:
+        with open(gh_sum, "a", encoding="utf-8") as f:
+            f.write(f"#### R2 Sync Result (`{status.upper()}`)\n\n")
+            f.write(f"{summary}\n\n")
+            if failed_month_records:
+                retry_tokens = [tok for tok, _days, _saved in failed_month_records]
+                f.write("**Months with skipped/failed days (remaining valid days saved to R2 when updated):**\n\n")
+                for tok, f_days, saved in failed_month_records:
+                    days_txt = ", ".join(f_days) if f_days else "month-level error"
+                    save_txt = "valid days uploaded" if saved else "no upload needed"
+                    f.write(f"- `{tok}` ({save_txt}) — skipped day(s): `{days_txt}`\n")
+                f.write(f"\nRetry `months` input:\n```\n{','.join(retry_tokens)}\n```\n\n")
+    except Exception:
+        pass
+
+
 def main() -> int:
     if not SYNC_SECRET:
         print("ERROR: SYNC_SECRET environment variable is missing.", file=sys.stderr)
@@ -1169,7 +1247,7 @@ def main() -> int:
     limiter = RateLimiter(REQUESTS_PER_SEC)
 
     print(
-        f"[BarReplay v3.3.0 R2 Binary Sync] Starting mode={mode}, workers={MAX_WORKERS}, "
+        f"[BarReplay v3.3.1 R2 Binary Sync] Starting mode={mode}, workers={MAX_WORKERS}, "
         f"rps={REQUESTS_PER_SEC}, retries={MAX_RETRIES}, pre_m1_months={PRE_M1_MONTHS}, "
         f"proxy_fallback={USE_PROXY_FALLBACK} against {API_BASE} at {now_utc.isoformat()}"
     )
@@ -1247,6 +1325,7 @@ def main() -> int:
     skipped_count = 0
     failed_count = 0
     details: List[str] = []
+    failed_month_records: List[Tuple[str, List[str], bool]] = []
 
     for sym in symbols:
         _duka_sym, _scale, digits, is_247, binance_sym, _mn, _mx = get_symbol_spec(sym)
@@ -1268,6 +1347,7 @@ def main() -> int:
 
         for yr, mo in month_plan:
             ym = yr * 100 + mo
+            month_token = f"{sym}:{yr}-{mo:02d}"
             last_day = calendar.monthrange(yr, mo)[1]
             mo_start_date = datetime.date(yr, mo, 1)
             mo_end_date = min(datetime.date(yr, mo, last_day), today_utc)
@@ -1400,7 +1480,8 @@ def main() -> int:
                         used_provider = "binance"
                         failed_days = []
 
-                # Merge logic: in clean full backfill, prefer fresh cleaned data; otherwise preserve existing + overlay new
+                # Merge logic: in clean full backfill, prefer fresh cleaned data; when any day failed,
+                # preserve existing R2 bars for the skipped day(s) and overlay all remaining valid days.
                 if mode == "backfill" and not failed_days and new_bars:
                     merged_bars: BarMap = {
                         ts: bar for ts, bar in new_bars.items() if mo_start_ts <= ts <= mo_end_ts
@@ -1421,15 +1502,17 @@ def main() -> int:
                             merged_bars[ts] = bar
 
                 merged_bars = strip_flat_closed_bars(merged_bars, is_h1=False, is_247=is_247)
-                recovered_new_ts = sum(1 for ts in merged_bars.keys() if ts not in existing_bars)
-                added_bars = recovered_new_ts
+                added_bars, modified_bars = count_bar_diffs(existing_bars, merged_bars, digits)
+                changed_bars = added_bars + modified_bars
 
                 if not merged_bars:
                     if failed_days:
                         failed_count += 1
-                        sample_f = ", ".join(d.isoformat() for d, _ in failed_days[:5])
-                        msg = f"{sym} {yr}-{mo:02d}: FAILED ({len(failed_days)} day(s) failed: {sample_f})"
+                        all_failed_iso = [d.isoformat() for d, _ in failed_days]
+                        failed_month_records.append((month_token, all_failed_iso, False))
+                        msg = f"{sym} {yr}-{mo:02d}: FAILED ({len(failed_days)} day(s) failed: {', '.join(all_failed_iso)})"
                         print(f"  [error] {msg}", file=sys.stderr)
+                        print(f"  [FAILED_MONTH] {month_token} failed_days={','.join(all_failed_iso)} saved_bars=0", file=sys.stderr)
                         details.append(msg)
                     else:
                         print(f"  [skip] {sym} {yr}-{mo:02d}: no candles returned")
@@ -1439,27 +1522,54 @@ def main() -> int:
                 new_end_sec = max(merged_bars.keys())
 
                 if failed_days:
-                    # Save any newly recovered bars so progress is preserved, while still marking month FAILED
-                    if added_bars > 0 and len(merged_bars) >= int(prev_count * 0.90):
+                    # Day-level resilience: skip ONLY the failed day(s) and upload all remaining valid/updated days.
+                    # Never overwrite an existing healthy R2 chunk if bar count dropped below 90%.
+                    ok_days_count = max(0, len(days_to_fetch) - len(failed_days))
+                    all_failed_iso = [d.isoformat() for d, _ in failed_days]
+                    saved_partial = False
+
+                    if changed_bars > 0 and (prev_count == 0 or len(merged_bars) >= int(prev_count * 0.90)):
                         gz_bytes, bar_count, start_sec, end_sec = pack_brb1_gz(merged_bars, digits, is_h1=False)
                         fname = f"{sym}_{yr}_{mo:02d}.bin.gz"
                         api_upload_binary(api_http, sym, ym, fname, gz_bytes, bar_count, start_sec, end_sec)
                         updated_count += 1
                         years_with_binary.add(yr)
                         sym_had_any_month_ok = True
+                        saved_partial = True
                         for hts, hbar in aggregate_m1_to_h1(merged_bars).items():
                             sym_h1_additions[hts] = hbar
+                        print(
+                            f"  [partial-uploaded] {sym} {yr}-{mo:02d}: saved {ok_days_count}/{len(days_to_fetch)} day(s) "
+                            f"(+{added_bars:,} new, ~{modified_bars:,} updated, total {bar_count:,}, "
+                            f"{len(gz_bytes) / 1024.0:.1f} KB via {used_provider}); skipped {len(failed_days)} failed day(s)"
+                        )
+
+                    # Option A: still mark month FAILED (exit code 1) so skipped day(s) remain flagged for retry
                     failed_count += 1
-                    sample_f = ", ".join(d.isoformat() for d, _ in failed_days[:6])
+                    failed_month_records.append((month_token, all_failed_iso, saved_partial))
                     msg = (
-                        f"{sym} {yr}-{mo:02d}: PARTIAL/FAILED — {len(failed_days)} day(s) failed "
-                        f"({sample_f}); +{added_bars:,} bars saved (total {len(merged_bars):,})"
+                        f"{sym} {yr}-{mo:02d}: PARTIAL/FAILED — skipped {len(failed_days)} day(s) "
+                        f"({', '.join(all_failed_iso)}); "
+                        f"{'saved ' if saved_partial else 'unchanged '}+{added_bars:,} new / ~{modified_bars:,} updated "
+                        f"(total {len(merged_bars):,})"
                     )
                     print(f"  [error] {msg}", file=sys.stderr)
+                    print(
+                        f"  [FAILED_MONTH] {month_token} failed_days={','.join(all_failed_iso)} "
+                        f"saved_bars={len(merged_bars) if saved_partial else 0}",
+                        file=sys.stderr,
+                    )
                     details.append(msg)
                     continue
 
-                if mode != "backfill" and ex_ds and added_bars == 0 and new_end_sec <= prev_end_sec and len(merged_bars) == prev_count:
+                if (
+                    mode != "backfill"
+                    and ex_ds
+                    and added_bars == 0
+                    and modified_bars == 0
+                    and new_end_sec <= prev_end_sec
+                    and len(merged_bars) == prev_count
+                ):
                     print(f"  [up-to-date] {sym} {yr}-{mo:02d}: {len(merged_bars):,} bars")
                     skipped_count += 1
                     years_with_binary.add(yr)
@@ -1477,14 +1587,17 @@ def main() -> int:
                     sym_h1_additions[hts] = hbar
 
                 kb = len(gz_bytes) / 1024.0
-                msg = f"{sym} {yr}-{mo:02d}: +{added_bars:,} bars (total {bar_count:,}, {kb:.1f} KB via {used_provider})"
+                mod_note = f", ~{modified_bars:,} updated" if modified_bars > 0 else ""
+                msg = f"{sym} {yr}-{mo:02d}: +{added_bars:,} new{mod_note} (total {bar_count:,}, {kb:.1f} KB via {used_provider})"
                 print(f"  [uploaded] {msg}")
                 details.append(msg)
 
             except Exception as exc:
                 failed_count += 1
+                failed_month_records.append((month_token, [], False))
                 err_msg = f"{sym} {yr}-{mo:02d}: FAILED ({exc})"
                 print(f"  [error] {err_msg}", file=sys.stderr)
+                print(f"  [FAILED_MONTH] {month_token} failed_days=ALL saved_bars=0", file=sys.stderr)
                 details.append(err_msg)
 
         for yr in sorted(years_with_binary):
@@ -1539,7 +1652,7 @@ def main() -> int:
                     fetched_h1, failed_h1 = fetch_dukascopy_h1_months(sym, uniq_h1_months, limiter)
                     if failed_h1:
                         failed_count += 1
-                        sample_h1 = ", ".join(f"{y}-{m:02d}" for (y, m), _ in failed_h1[:6])
+                        sample_h1 = ", ".join(f"{y}-{m:02d}" for (y, m), _ in failed_h1)
                         h1_err = f"{sym} H1 context: {len(failed_h1)} month(s) failed ({sample_h1})"
                         print(f"  [error] {h1_err}", file=sys.stderr)
                         details.append(h1_err)
@@ -1583,7 +1696,12 @@ def main() -> int:
         f"{updated_count} month(s) updated, {skipped_count} up-to-date, {failed_count} failed "
         f"({limiter.total_requests} Duka reqs, {limiter.retry_count} retries, {elapsed:.1f}s)."
     )
-    print(f"[BarReplay v3.3.0 R2 Binary Sync] {status.upper()} — {summary}")
+    print(f"[BarReplay v3.3.1 R2 Binary Sync] {status.upper()} — {summary}")
+    if failed_month_records:
+        retry_csv = ",".join(tok for tok, _days, _saved in failed_month_records)
+        print(f"[RETRY_MONTHS] {retry_csv}", file=sys.stderr)
+
+    append_github_step_summary(status, summary, failed_month_records)
 
     api_report_status(api_http, {
         "status": status,
