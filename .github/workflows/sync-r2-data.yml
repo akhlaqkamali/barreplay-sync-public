@@ -15,7 +15,7 @@ on:
         required: false
         default: ''
       months:
-        description: 'Optional month(s) filter (e.g. 2026-12, 2026-10..2026-12, or XAUUSD:2020-05,US100:2026-03)'
+        description: 'Optional month(s) filter (e.g. 2026-12, 2026-10..2026-12, or XAUUSD:2020-05,AUDCAD:2024-03)'
         required: false
         default: ''
       mode:
@@ -32,8 +32,10 @@ on:
 permissions:
   contents: read
 
+# Scheduled cron runs share one lock; separate manual workflow runs execute independently in parallel
+# while each individual run steps through its own jobs sequentially (max-parallel: 1).
 concurrency:
-  group: barreplay-r2-sync
+  group: ${{ github.event_name == 'schedule' && 'barreplay-r2-sync-schedule' || format('barreplay-r2-sync-manual-{0}', github.run_id) }}
   cancel-in-progress: false
 
 jobs:
@@ -44,7 +46,7 @@ jobs:
     outputs:
       matrix: ${{ steps.build.outputs.matrix }}
     steps:
-      - name: Build sequential (symbol, year) job matrix
+      - name: Build sequential (symbol, year/month) job matrix
         id: build
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -68,6 +70,7 @@ jobs:
               "USDCAD", "USDCHF", "USDJPY", "EURJPY", "GBPJPY",
               "US30", "US100", "US500", "BTCUSD", "ETHUSD",
           ]
+          MAX_MATRIX_JOBS = 250  # Safely under GitHub's hard 256-job matrix ceiling
 
           event_name = (os.environ.get("EVENT_NAME") or "").strip()
           in_symbols = (os.environ.get("INPUT_SYMBOLS") or "").strip()
@@ -114,6 +117,77 @@ jobs:
                           out.add(y)
               return sorted(out) if out else [cur_year]
 
+          def parse_ym_token(tok):
+              m = re.match(r"^(\d{4})[-/_]?(\d{1,2})$", (tok or "").strip())
+              if not m:
+                  return None
+              y, mo = int(m.group(1)), int(m.group(2))
+              if 2003 <= y <= 2099 and 1 <= mo <= 12:
+                  return y * 100 + mo
+              return None
+
+          def expand_ym_range(ym1, ym2):
+              if ym1 > ym2:
+                  ym1, ym2 = ym2, ym1
+              out = []
+              y, mo = ym1 // 100, ym1 % 100
+              end_y, end_m = ym2 // 100, ym2 % 100
+              while (y, mo) <= (end_y, end_m) and len(out) < 360:
+                  out.append(y * 100 + mo)
+                  mo += 1
+                  if mo > 12:
+                      mo = 1
+                      y += 1
+              return out
+
+          def parse_months_tokens(raw):
+              """
+              Parses targeted months such as:
+              - AUDCAD:2024-03,AUDCAD:2025-01
+              - AUDCAD:2024-01..2024-04
+              - 2024-03,2024-07,2025-01 (paired with symbols input or config symbols)
+              - 2024-01..2024-04
+              Returns (scoped_by_sym, scoped_sym_order, unscoped_yms).
+              """
+              scoped_by_sym = {}
+              scoped_sym_order = []
+              unscoped_yms = set()
+              for part in re.split(r"[\s,;]+", raw or ""):
+                  if not part:
+                      continue
+                  sym_prefix = None
+                  spec = part.strip()
+                  if ":" in spec:
+                      left, right = spec.split(":", 1)
+                      clean_sym = re.sub(r"[^A-Z0-9]", "", left.upper())
+                      if len(clean_sym) >= 3:
+                          sym_prefix = clean_sym
+                      spec = right.strip()
+
+                  yms = []
+                  if ".." in spec:
+                      a_str, b_str = spec.split("..", 1)
+                      ym1 = parse_ym_token(a_str)
+                      ym2 = parse_ym_token(b_str)
+                      if ym1 and ym2:
+                          yms = [v for v in expand_ym_range(ym1, ym2) if 200301 <= v <= cur_ym]
+                  else:
+                      ym_v = parse_ym_token(spec)
+                      if ym_v and 200301 <= ym_v <= cur_ym:
+                          yms = [ym_v]
+
+                  if not yms:
+                      continue
+                  if sym_prefix:
+                      if sym_prefix not in scoped_by_sym:
+                          scoped_by_sym[sym_prefix] = set()
+                          scoped_sym_order.append(sym_prefix)
+                      scoped_by_sym[sym_prefix].update(yms)
+                  else:
+                      unscoped_yms.update(yms)
+
+              return scoped_by_sym, scoped_sym_order, unscoped_yms
+
           def fetch_config():
               if not sync_secret:
                   return {}
@@ -151,20 +225,91 @@ jobs:
                   "pre_m1": "1",
               })
           elif in_months:
-              # Targeted month(s) run (e.g. XAUUSD:2020-05 or 2026-10..2026-12)
+              # Targeted month(s) run: expand into 1 job per SYMBOL:YYYY-MM sequentially.
+              # Automatically batches into the smallest chunk size needed if total exceeds MAX_MATRIX_JOBS.
+              scoped_by_sym, scoped_sym_order, unscoped_yms = parse_months_tokens(in_months)
               explicit_syms = parse_symbols(in_symbols)
-              has_pair_prefix = ":" in in_months
-              if len(explicit_syms) > 1 and not has_pair_prefix:
-                  for sym in explicit_syms:
-                      chunks.append({
-                          "label": f"{sym} ({in_months})",
-                          "symbols": sym,
-                          "years": in_years,
-                          "months": in_months,
-                          "mode": mode,
-                          "pre_m1": "0",
-                      })
+
+              unscoped_syms = []
+              if unscoped_yms:
+                  if explicit_syms:
+                      unscoped_syms = list(explicit_syms)
+                  else:
+                      cfg = fetch_config()
+                      unscoped_syms = [s.upper() for s in (cfg.get("symbols") or DEFAULT_SYMBOLS) if s]
+
+              # Preserve clean symbol order: explicit symbols first, then scoped prefixes from months
+              ordered_syms = []
+              for s in unscoped_syms + scoped_sym_order:
+                  if s not in ordered_syms:
+                      ordered_syms.append(s)
+
+              per_sym_months = []
+              for sym in ordered_syms:
+                  ym_set = set(scoped_by_sym.get(sym, set()))
+                  if sym in unscoped_syms:
+                      ym_set.update(unscoped_yms)
+                  if ym_set:
+                      per_sym_months.append((sym, sorted(ym_set)))
+
+              total_month_tasks = sum(len(yms) for _s, yms in per_sym_months)
+
+              if total_month_tasks > 0:
+                  if len(per_sym_months) <= MAX_MATRIX_JOBS:
+                      # Find smallest per-symbol batch size that fits within MAX_MATRIX_JOBS
+                      batch_size = 1
+                      while sum(math.ceil(len(yms) / batch_size) for _s, yms in per_sym_months) > MAX_MATRIX_JOBS:
+                          batch_size += 1
+
+                      if batch_size > 1:
+                          print(
+                              f"[plan-info] {total_month_tasks} targeted month(s) exceed {MAX_MATRIX_JOBS}-job cap; "
+                              f"auto-batching up to {batch_size} month(s)/job per symbol."
+                          )
+
+                      for sym, yms in per_sym_months:
+                          for idx in range(0, len(yms), batch_size):
+                              batch = yms[idx:idx + batch_size]
+                              m_tokens = [f"{sym}:{ym // 100}-{ym % 100:02d}" for ym in batch]
+                              y_list = sorted({ym // 100 for ym in batch})
+                              y_spec = ",".join(str(y) for y in y_list)
+                              if len(batch) == 1:
+                                  lbl = f"{sym} {batch[0] // 100}-{batch[0] % 100:02d}"
+                              else:
+                                  lbl = (
+                                      f"{sym} {batch[0] // 100}-{batch[0] % 100:02d}"
+                                      f"..{batch[-1] // 100}-{batch[-1] % 100:02d} ({len(batch)}m)"
+                                  )
+                              chunks.append({
+                                  "label": lbl,
+                                  "symbols": sym,
+                                  "years": y_spec,
+                                  "months": ",".join(m_tokens),
+                                  "mode": mode,
+                                  "pre_m1": "0",
+                              })
+                  else:
+                      # Extreme fallback (>250 distinct symbols): cross-symbol batching
+                      flat_pairs = [(sym, ym) for sym, yms in per_sym_months for ym in yms]
+                      batch_size = math.ceil(len(flat_pairs) / MAX_MATRIX_JOBS)
+                      for b_i, idx in enumerate(range(0, len(flat_pairs), batch_size), 1):
+                          batch = flat_pairs[idx:idx + batch_size]
+                          b_syms = []
+                          for s, _ym in batch:
+                              if s not in b_syms:
+                                  b_syms.append(s)
+                          m_tokens = [f"{s}:{ym // 100}-{ym % 100:02d}" for s, ym in batch]
+                          y_spec = ",".join(str(y) for y in sorted({ym // 100 for _s, ym in batch}))
+                          chunks.append({
+                              "label": f"Batch {b_i} ({len(batch)}m)",
+                              "symbols": ",".join(b_syms),
+                              "years": y_spec,
+                              "months": ",".join(m_tokens),
+                              "mode": mode,
+                              "pre_m1": "0",
+                          })
               else:
+                  # Fallback if months input could not be pre-parsed into valid past/current months
                   lbl_sym = ",".join(explicit_syms[:3]) + ("..." if len(explicit_syms) > 3 else "") if explicit_syms else "Targeted"
                   chunks.append({
                       "label": f"{lbl_sym} ({in_months})",
@@ -211,7 +356,7 @@ jobs:
                   total_pairs += len(yrs)
 
               # Stay safely below GitHub's 256-job matrix cap by batching years only if needed
-              group_size = max(1, math.ceil(total_pairs / 240)) if total_pairs > 250 else 1
+              group_size = max(1, math.ceil(total_pairs / 240)) if total_pairs > MAX_MATRIX_JOBS else 1
 
               for sym, yrs in per_sym_years:
                   yr_set = set(yrs)
@@ -243,7 +388,7 @@ jobs:
           matrix_json = json.dumps({"include": chunks}, separators=(",", ":"))
           print(f"Planned {len(chunks)} sequential job(s) [mode={mode}]:")
           for i, c in enumerate(chunks, 1):
-              print(f"  {i:2d}. {c['label']} (symbols='{c['symbols']}', years='{c['years']}', months='{c['months']}', pre_m1={c['pre_m1']})")
+              print(f"  {i:3d}. {c['label']} (symbols='{c['symbols']}', years='{c['years']}', months='{c['months']}', pre_m1={c['pre_m1']})")
 
           gh_out = os.environ.get("GITHUB_OUTPUT")
           if gh_out:
@@ -262,12 +407,12 @@ jobs:
     name: Sync ${{ matrix.label }}
     needs: plan
     runs-on: ubuntu-latest
-    # Each (symbol, year) chunk gets its own fresh 6-hour runner budget (~30-45m typical)
+    # Each (symbol, year/month) chunk gets its own fresh 6-hour runner budget
     timeout-minutes: 350
     strategy:
-      # Strictly sequential: preserves 3.0 req/s Dukascopy pacing and prevents _h1.bin.gz write races
+      # Strictly sequential within this workflow run (month-by-month or year-by-year)
       max-parallel: 1
-      # If one year hits a Dukascopy 503 error, remaining years/pairs still finish automatically
+      # If one month/year fails, remaining jobs in this run still execute automatically
       fail-fast: false
       matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
 
@@ -287,7 +432,7 @@ jobs:
       - name: Install requests (fast, no pip self-upgrade)
         run: python -m pip install --quiet --disable-pip-version-check --no-cache-dir requests
 
-      - name: Run BarReplay v3.3 R2 Binary Sync (${{ matrix.label }})
+      - name: Run BarReplay R2 Binary Sync (${{ matrix.label }})
         env:
           BARREPLAY_API_URL: ${{ secrets.BARREPLAY_API_URL || 'https://barreplay.online' }}
           SYNC_SECRET: ${{ secrets.SYNC_SECRET }}
