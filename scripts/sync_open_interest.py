@@ -71,7 +71,7 @@ DXY_MIN_DATE = (os.environ.get("OI_DXY_MIN_DATE") or "2026-12-01").strip()
 # Max calendar-day gap allowed when computing fallback OI delta (prevents multi-month gap spikes)
 MAX_FALLBACK_DELTA_GAP_DAYS = 14
 
-# 26 Active Contracts (1 ICE + 25 CME Futures)
+# 25 Active Contracts (1 ICE + 24 CME Futures)
 # Matches migrate_oi_excel.py IDs & metadata exactly.
 CONTRACTS: List[Dict[str, Any]] = [
     # Dollar Index (ICE Futures U.S.)
@@ -80,7 +80,6 @@ CONTRACTS: List[Dict[str, Any]] = [
     {"id": "GOLD", "name": "Gold Futures", "category": "METALS", "exchange": "CME", "code": "GC", "chart_symbol": "XAUUSD"},
     {"id": "SILVER", "name": "Silver Futures", "category": "METALS", "exchange": "CME", "code": "SI", "chart_symbol": "XAGUSD"},
     {"id": "COPPER", "name": "High Grade Copper Futures", "category": "METALS", "exchange": "CME", "code": "HG", "chart_symbol": "COPPER"},
-    {"id": "IRON_ORE", "name": "Iron Ore 62% Fe CFR China Futures", "category": "METALS", "exchange": "CME", "code": "TIO", "chart_symbol": ""},
     {"id": "PALLADIUM", "name": "Palladium Futures", "category": "METALS", "exchange": "CME", "code": "PA", "chart_symbol": ""},
     {"id": "PLATINUM", "name": "Platinum Futures", "category": "METALS", "exchange": "CME", "code": "PL", "chart_symbol": ""},
     # Energy (CME / NYMEX)
@@ -112,8 +111,7 @@ CME_CODE_TO_ID: Dict[str, str] = {
     c["code"].upper(): c["id"] for c in CONTRACTS if c["exchange"] == "CME"
 }
 
-# Secondary description fallbacks for CME contracts whose clearing code may vary
-CME_IRON_ORE_CODES = {"TIO", "ICT", "IOE", "FE"}
+# Active CME clearing codes mapped directly via CME_CODE_TO_ID
 
 
 # ---------------------------------------------------------------------------
@@ -322,7 +320,8 @@ def parse_cme_daily_volume_xlsx(
         col_oi_chg: Optional[str] = "M"
 
         results: Dict[str, Tuple[int, int, Optional[int]]] = {}
-        iron_ore_candidates: List[Tuple[int, int, Optional[int], str]] = []
+        header_accum: Dict[str, List[str]] = {}
+        headers_locked = False
 
         for row_el in sheet_data.findall(f"{{{NS_MAIN}}}row"):
             r_num = int(row_el.attrib.get("r", "0") or 0)
@@ -352,73 +351,72 @@ def parse_cme_daily_volume_xlsx(
             if not cols:
                 continue
 
-            # Row 1-3: detect Trade Date & column letters dynamically
-            if r_num <= 5:
+            # Rows 1-6: detect Trade Date & accumulate multi-row CME column headers dynamically
+            if r_num <= 6:
                 for val in cols.values():
                     if "trade date" in val.lower():
                         parsed_dt = _parse_trade_date_str(val)
                         if parsed_dt:
                             trade_date = parsed_dt
-                row_vals_lower = {k: v.lower().replace("\n", " ") for k, v in cols.items()}
-                if any("commodity indicator" in v for v in row_vals_lower.values()):
-                    detected_chg: Optional[str] = None
-                    for k, v in row_vals_lower.items():
-                        v_clean = " ".join(v.split())
-                        if "commodity indicator" in v_clean:
-                            col_code = k
-                        elif "product description" in v_clean:
-                            col_desc = k
-                        elif "future/option" in v_clean:
-                            col_fo = k
-                        elif "total" in v_clean and "volume" in v_clean:
-                            col_vol = k
-                        elif ("open" in v_clean and "interest" in v_clean) and ("change" not in v_clean and "chg" not in v_clean):
-                            col_oi = k
-                        elif (
-                            ("open" in v_clean and "interest" in v_clean and ("change" in v_clean or "chg" in v_clean))
-                            or ("oi" in v_clean and ("change" in v_clean or "chg" in v_clean))
-                            or v_clean in ("change", "chg", "oi change", "oi chg", "net change", "change in open interest")
-                        ):
-                            detected_chg = k
-                    if detected_chg is None and col_oi:
-                        next_col = _idx_to_col_letter(_col_letter_to_idx(col_oi) + 1)
-                        nxt_hdr = " ".join((row_vals_lower.get(next_col) or "").split())
-                        if "change" in nxt_hdr or "chg" in nxt_hdr or "diff" in nxt_hdr:
-                            detected_chg = next_col
-                    col_oi_chg = detected_chg
-                    continue
+
+                row_vals_lower = {k: " ".join(v.lower().replace("\n", " ").split()) for k, v in cols.items()}
+                is_data_row = (cols.get(col_fo) or "").strip().upper() in ("F", "O") and _parse_int_safe(cols.get(col_oi)) is not None
+                if not is_data_row:
+                    for k, v_clean in row_vals_lower.items():
+                        if v_clean and "trade date" not in v_clean:
+                            header_accum.setdefault(k, []).append(v_clean)
+                    merged_hdrs = {k: " ".join(parts) for k, parts in header_accum.items()}
+                    if any("commodity indicator" in v for v in merged_hdrs.values()):
+                        detected_chg: Optional[str] = None
+                        for k, v_clean in merged_hdrs.items():
+                            if "commodity indicator" in v_clean:
+                                col_code = k
+                            elif "product description" in v_clean:
+                                col_desc = k
+                            elif "future/option" in v_clean:
+                                col_fo = k
+                            elif "total" in v_clean and "volume" in v_clean:
+                                col_vol = k
+                            elif ("open" in v_clean and "interest" in v_clean) and ("change" not in v_clean and "chg" not in v_clean):
+                                col_oi = k
+                        for k, v_clean in merged_hdrs.items():
+                            if k == col_oi:
+                                continue
+                            if (
+                                ("open" in v_clean and "interest" in v_clean and ("change" in v_clean or "chg" in v_clean))
+                                or ("oi" in v_clean and ("change" in v_clean or "chg" in v_clean))
+                                or v_clean in ("change", "chg", "oi change", "oi chg", "net change", "change in open interest", "open interest diff", "oi diff")
+                            ):
+                                detected_chg = k
+                                break
+                        if detected_chg is None and col_oi:
+                            next_col = _idx_to_col_letter(_col_letter_to_idx(col_oi) + 1)
+                            nxt_hdr = merged_hdrs.get(next_col, "")
+                            if any(tok in nxt_hdr for tok in ("change", "chg", "diff", "+/-", "net")):
+                                detected_chg = next_col
+                        col_oi_chg = detected_chg
+                        headers_locked = True
+                        continue
 
             fo = (cols.get(col_fo) or "").strip().upper()
             if fo != "F":
                 continue
 
             code = (cols.get(col_code) or "").strip().upper()
-            desc = (cols.get(col_desc) or "").strip().upper()
             vol = _parse_int_safe(cols.get(col_vol))
             oi = _parse_int_safe(cols.get(col_oi))
             if oi is None or oi < 0:
                 continue
             vol_val = max(0, vol) if vol is not None else 0
-            oi_chg_val: Optional[int] = _parse_int_safe(cols.get(col_oi_chg)) if col_oi_chg else None
+            oi_chg_val: Optional[int] = _parse_int_safe(cols.get(col_oi_chg)) if (col_oi_chg and headers_locked) else None
 
             # Primary exact Commodity Indicator match
             cid = CME_CODE_TO_ID.get(code)
             if cid:
-                # If duplicate code ever appears, keep the row with larger OI
                 prev = results.get(cid)
                 if prev is None or oi > prev[1]:
                     results[cid] = (vol_val, oi, oi_chg_val)
                 continue
-
-            # Fallback Iron Ore detector (handles TIO / ICT / 62% Fe CFR China Platts/TSI)
-            if code in CME_IRON_ORE_CODES or ("IRON ORE" in desc and "62%" in desc and "SPREAD" not in desc and "SWAP" not in desc):
-                iron_ore_candidates.append((oi, vol_val, oi_chg_val, f"{code}:{desc}"))
-
-        if "IRON_ORE" not in results and iron_ore_candidates:
-            iron_ore_candidates.sort(key=lambda x: x[0], reverse=True)
-            best_oi, best_vol, best_chg, _lbl = iron_ore_candidates[0]
-            if best_oi > 0:
-                results["IRON_ORE"] = (best_vol, best_oi, best_chg)
 
         return (trade_date or fallback_date), results
 
@@ -1340,6 +1338,19 @@ def fetch_ice_dxy_playwright(
                 method = f"{method}+{fb_method}_vol"
             if not dt_iso and fb_dt:
                 dt_iso = fb_dt
+
+        # Mathematical sanity guard: a single day's DXY OI change cannot plausibly exceed
+        # 25% of total OI or > 1.5x daily volume (prevents PDF column misalignment spikes like +14,610 on 5,821 vol)
+        if oi_chg_official is not None:
+            implausible_vs_oi = oi_total > 0 and abs(oi_chg_official) > int(oi_total * 0.25)
+            implausible_vs_vol = vol_total > 0 and abs(oi_chg_official) > max(int(vol_total * 1.5), 2500)
+            if implausible_vs_oi or implausible_vs_vol:
+                print(
+                    f"  [ice-sanity] Rejecting implausible ICE Report 114 oi_change={oi_chg_official:+,} "
+                    f"(vol={vol_total:,}, oi={oi_total:,}); using OI delta fallback instead.",
+                    file=sys.stderr,
+                )
+                oi_chg_official = None
     elif vol_fallback_hit:
         dt_iso, vol_total, oi_total, row_cnt, method = vol_fallback_hit
     else:
@@ -1508,6 +1519,26 @@ def build_latest_summary(
 # ---------------------------------------------------------------------------
 # Auto-Generated Downloadable Master Excel Workbook (Macro-Free .xlsx)
 # ---------------------------------------------------------------------------
+def _iso_to_excel_date(dt_iso: Any) -> Any:
+    s = str(dt_iso or "").strip()
+    if re.match(r"^\d{4}-\d{2}-\d{2}$", s):
+        try:
+            return datetime.date.fromisoformat(s)
+        except ValueError:
+            pass
+    return s
+
+
+def _fmt_dd_mmm_yyyy(dt_iso: Any) -> str:
+    s = str(dt_iso or "").strip()
+    if re.match(r"^\d{4}-\d{2}-\d{2}$", s):
+        try:
+            return datetime.date.fromisoformat(s).strftime("%d-%b-%Y")
+        except ValueError:
+            pass
+    return s or "-"
+
+
 def build_master_excel_bytes(
     latest_payload: Dict[str, Any],
     histories: Dict[str, List[List[Any]]],
@@ -1522,23 +1553,31 @@ def build_master_excel_bytes(
     ws_dash.views.sheetView[0].showGridLines = True
 
     fill_title = PatternFill("solid", fgColor="0F172A")
-    fill_cat = PatternFill("solid", fgColor="1E293B")
-    fill_hdr = PatternFill("solid", fgColor="334155")
     fill_pos = PatternFill("solid", fgColor="DCFCE7")
     fill_neg = PatternFill("solid", fgColor="FEE2E2")
     fill_zebra = PatternFill("solid", fgColor="F8FAFC")
 
+    # 4-Color Sequential Category Heading Palette (Top Category Banner, Sub-Header Fill) — matched to COT Excel
+    cat_palette = [
+        (PatternFill("solid", fgColor="1E3A8A"), PatternFill("solid", fgColor="2B4C9E")),  # Deep Navy / Indigo
+        (PatternFill("solid", fgColor="0F766E"), PatternFill("solid", fgColor="148F84")),  # Deep Teal
+        (PatternFill("solid", fgColor="5B21B6"), PatternFill("solid", fgColor="6D28D9")),  # Royal Purple
+        (PatternFill("solid", fgColor="9A3412"), PatternFill("solid", fgColor="B45309")),  # Warm Amber-Brown
+    ]
+
     font_title = Font(name="Calibri", size=14, bold=True, color="FFFFFF")
     font_sub = Font(name="Calibri", size=10, color="CBD5E1")
-    font_cat = Font(name="Calibri", size=11, bold=True, color="F87171")
+    font_cat = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
     font_hdr = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
     font_bold = Font(name="Calibri", size=10, bold=True, color="0F172A")
     font_reg = Font(name="Calibri", size=10, color="1E293B")
     font_pos = Font(name="Calibri", size=10, bold=True, color="166534")
     font_neg = Font(name="Calibri", size=10, bold=True, color="991B1B")
 
-    thin_side = Side(style="thin", color="E2E8F0")
+    thin_side = Side(style="thin", color="CBD5E1")
+    thin_hdr = Side(style="thin", color="94A3B8")
     border_cell = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+    border_hdr = Border(left=thin_hdr, right=thin_hdr, top=thin_hdr, bottom=thin_hdr)
 
     ws_dash.merge_cells("A1:J1")
     ws_dash["A1"] = "BarReplay — Futures Open Interest & Daily Volume Master (CME Group + ICE DXY)"
@@ -1548,7 +1587,10 @@ def build_master_excel_bytes(
     ws_dash.row_dimensions[1].height = 28
 
     ws_dash.merge_cells("A2:J2")
-    ws_dash["A2"] = f"Latest Trade Date: {latest_payload.get('trade_date') or '-'}   |   Auto-Synced UTC: {latest_payload.get('updated_at')}"
+    ws_dash["A2"] = (
+        f"Latest Trade Date: {_fmt_dd_mmm_yyyy(latest_payload.get('trade_date'))}   |   "
+        f"Contracts: {len(CONTRACTS)} (1 ICE + {len(CONTRACTS) - 1} CME)   |   Auto-Synced UTC: {latest_payload.get('updated_at')}"
+    )
     ws_dash["A2"].font = font_sub
     ws_dash["A2"].fill = fill_title
     ws_dash["A2"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
@@ -1558,7 +1600,7 @@ def build_master_excel_bytes(
         "Contract", "ID", "Exchange", "Code", "Trade Date",
         "Daily Volume", "Open Interest", "Daily OI Change", "OI Change %", "5D OI Change",
     ]
-    col_widths = [34, 14, 10, 8, 13, 15, 16, 16, 13, 15]
+    col_widths = [34, 14, 10, 8, 14, 15, 16, 16, 13, 15]
     for idx, width in enumerate(col_widths, start=1):
         ws_dash.column_dimensions[get_column_letter(idx)].width = width
 
@@ -1572,6 +1614,9 @@ def build_master_excel_bytes(
         "INDICES": "EQUITY INDICES (CME / CBOT)",
         "RATES": "INTEREST RATES (CME / CBOT)",
     }
+    cat_fill_map: Dict[str, Tuple[PatternFill, PatternFill]] = {
+        cat: cat_palette[i % len(cat_palette)] for i, cat in enumerate(cat_order)
+    }
 
     by_cat: Dict[str, List[Dict[str, Any]]] = {c: [] for c in cat_order}
     for item in latest_payload.get("contracts", []):
@@ -1581,10 +1626,13 @@ def build_master_excel_bytes(
         group = by_cat.get(cat, [])
         if not group:
             continue
+        top_fill, sub_fill = cat_fill_map[cat]
         ws_dash.merge_cells(start_row=row_idx, start_column=1, end_row=row_idx, end_column=10)
+        for ci in range(1, 11):
+            ws_dash.cell(row=row_idx, column=ci).fill = top_fill
+            ws_dash.cell(row=row_idx, column=ci).border = border_hdr
         c_cell = ws_dash.cell(row=row_idx, column=1, value=cat_labels.get(cat, cat))
         c_cell.font = font_cat
-        c_cell.fill = fill_cat
         c_cell.alignment = Alignment(horizontal="left", vertical="center", indent=1)
         ws_dash.row_dimensions[row_idx].height = 22
         row_idx += 1
@@ -1592,19 +1640,20 @@ def build_master_excel_bytes(
         for col_i, h_txt in enumerate(headers, start=1):
             hc = ws_dash.cell(row=row_idx, column=col_i, value=h_txt)
             hc.font = font_hdr
-            hc.fill = fill_hdr
-            hc.alignment = Alignment(horizontal="right" if col_i >= 6 else "left", vertical="center")
-            hc.border = border_cell
+            hc.fill = sub_fill
+            hc.alignment = Alignment(horizontal="right" if col_i >= 6 else ("center" if col_i == 5 else "left"), vertical="center")
+            hc.border = border_hdr
         ws_dash.row_dimensions[row_idx].height = 20
         row_idx += 1
 
         for z_i, item in enumerate(group):
+            dt_val = _iso_to_excel_date(item["date"]) if item["date"] else "-"
             vals = [
                 item["name"],
                 item["id"],
                 item["exchange"],
                 item["code"],
-                item["date"] or "-",
+                dt_val,
                 item["volume"],
                 item["oi"],
                 item["oi_change"],
@@ -1631,37 +1680,43 @@ def build_master_excel_bytes(
                 else:
                     cell.font = font_reg
 
-                if col_i in (6, 7):
+                if col_i == 5:
+                    cell.number_format = "dd-mmm-yyyy"
+                    cell.alignment = Alignment(horizontal="center", vertical="center")
+                elif col_i in (6, 7):
                     cell.number_format = "#,##0"
-                    cell.alignment = Alignment(horizontal="right")
+                    cell.alignment = Alignment(horizontal="right", vertical="center")
                 elif col_i in (8, 10):
                     cell.number_format = "+#,##0;-#,##0;0"
-                    cell.alignment = Alignment(horizontal="right")
+                    cell.alignment = Alignment(horizontal="right", vertical="center")
                 elif col_i == 9:
                     cell.number_format = "+0.00%;-0.00%;0.00%"
-                    cell.alignment = Alignment(horizontal="right")
+                    cell.alignment = Alignment(horizontal="right", vertical="center")
                 else:
-                    cell.alignment = Alignment(horizontal="left")
+                    cell.alignment = Alignment(horizontal="left", vertical="center")
             ws_dash.row_dimensions[row_idx].height = 19
             row_idx += 1
         row_idx += 1
 
     ws_dash.freeze_panes = "A4"
 
-    # Individual Contract History Sheets (Newest Date on Row 2, matching original workbook convention)
+    # Individual Contract History Sheets (Newest Date on Row 2, dd-mmm-yyyy dates, category-matched headers)
     for meta in CONTRACTS:
         cid = meta["id"]
         rows = histories.get(cid, [])
         tab_name = cid[:31]
         ws = wb.create_sheet(title=tab_name)
+        top_fill, sub_fill = cat_fill_map.get(meta["category"], cat_palette[0])
         ws.append(["Date", "Daily Volume", "Futures Open Interest", "Change in Futures Open Interest"])
         for col_i in range(1, 5):
             hc = ws.cell(row=1, column=col_i)
             hc.font = font_hdr
-            hc.fill = fill_hdr
-            hc.alignment = Alignment(horizontal="right" if col_i >= 2 else "left")
+            hc.fill = top_fill if col_i in (1, 3) else sub_fill
+            hc.alignment = Alignment(horizontal="right" if col_i >= 2 else "center", vertical="center")
+            hc.border = border_hdr
+        ws.row_dimensions[1].height = 22
 
-        ws.column_dimensions["A"].width = 13
+        ws.column_dimensions["A"].width = 14
         ws.column_dimensions["B"].width = 15
         ws.column_dimensions["C"].width = 22
         ws.column_dimensions["D"].width = 28
@@ -1669,7 +1724,9 @@ def build_master_excel_bytes(
         # Write descending (newest at row 2)
         desc_rows = list(reversed(rows))
         for r_i, r in enumerate(desc_rows, start=2):
-            ws.cell(row=r_i, column=1, value=r[0])
+            c_dt = ws.cell(row=r_i, column=1, value=_iso_to_excel_date(r[0]))
+            c_dt.number_format = "dd-mmm-yyyy"
+            c_dt.alignment = Alignment(horizontal="center")
             c_vol = ws.cell(row=r_i, column=2, value=int(r[1]))
             c_oi = ws.cell(row=r_i, column=3, value=int(r[2]))
             c_chg = ws.cell(row=r_i, column=4, value=int(r[3]))
@@ -1680,14 +1737,20 @@ def build_master_excel_bytes(
         # Add clean 30-day chronological helper range in F:G + native LineChart
         chart_rows = rows[-30:]
         if len(chart_rows) >= 2:
-            ws.cell(row=1, column=6, value="Chart Date").font = font_hdr
-            ws.cell(row=1, column=6).fill = fill_hdr
-            ws.cell(row=1, column=7, value="Open Interest (30D)").font = font_hdr
-            ws.cell(row=1, column=7).fill = fill_hdr
-            ws.column_dimensions["F"].width = 12
-            ws.column_dimensions["G"].width = 18
+            c_fd = ws.cell(row=1, column=6, value="Chart Date")
+            c_fd.font = font_hdr
+            c_fd.fill = top_fill
+            c_fd.alignment = Alignment(horizontal="center", vertical="center")
+            c_fo = ws.cell(row=1, column=7, value="Open Interest (30D)")
+            c_fo.font = font_hdr
+            c_fo.fill = sub_fill
+            c_fo.alignment = Alignment(horizontal="right", vertical="center")
+            ws.column_dimensions["F"].width = 14
+            ws.column_dimensions["G"].width = 20
             for c_i, cr in enumerate(chart_rows, start=2):
-                ws.cell(row=c_i, column=6, value=cr[0])
+                cd = ws.cell(row=c_i, column=6, value=_iso_to_excel_date(cr[0]))
+                cd.number_format = "dd-mmm-yyyy"
+                cd.alignment = Alignment(horizontal="center")
                 coi = ws.cell(row=c_i, column=7, value=int(cr[2]))
                 coi.number_format = "#,##0"
 
@@ -1777,6 +1840,25 @@ def main() -> int:
                 pruned = len(rows) - len(cleaned)
                 print(f"[OI Sync] Pruned {pruned} legacy pre-{DXY_MIN_DATE} DXY rows for clean continuous ICE history.")
                 rows = cleaned
+                pre_modified_ids.add("DXY")
+            # Self-heal any previously stored implausible DXY OI change spike (e.g. +14,610 on 5,821 vol)
+            healed = False
+            prev_dxy_oi: Optional[int] = None
+            prev_dxy_dt: Optional[str] = None
+            for r in rows:
+                r_dt, r_vol, r_oi, r_chg = str(r[0]), int(r[1]), int(r[2]), int(r[3])
+                bad_oi = r_oi > 0 and abs(r_chg) > int(r_oi * 0.25)
+                bad_vol = r_vol > 0 and abs(r_chg) > max(int(r_vol * 1.5), 2500)
+                if bad_oi or bad_vol:
+                    if prev_dxy_oi is not None and prev_dxy_dt is not None and _days_between_iso(prev_dxy_dt, r_dt) <= MAX_FALLBACK_DELTA_GAP_DAYS:
+                        r[3] = r_oi - prev_dxy_oi
+                    else:
+                        r[3] = 0
+                    healed = True
+                prev_dxy_oi = r_oi
+                prev_dxy_dt = r_dt
+            if healed:
+                print("[OI Sync] Self-healed implausible historical DXY OI change row(s).")
                 pre_modified_ids.add("DXY")
         histories[cid] = rows
     print(f"[OI Sync] Loaded existing R2 baseline: {sum(len(v) for v in histories.values()):,} total rows across {len(CONTRACTS)} contracts")
