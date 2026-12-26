@@ -70,6 +70,7 @@ ICE_DXY_URL = "https://www.ice.com/products/194/US-Dollar-Index-Futures/data"
 DXY_MIN_DATE = (os.environ.get("OI_DXY_MIN_DATE") or "2026-12-01").strip()
 # Max calendar-day gap allowed when computing fallback OI delta (prevents multi-month gap spikes)
 MAX_FALLBACK_DELTA_GAP_DAYS = 14
+EXCEL_TEMPLATE_VERSION = 2  # Bump whenever Excel layout/styling changes to trigger auto-rebuild
 
 # 25 Active Contracts (1 ICE + 24 CME Futures)
 # Matches migrate_oi_excel.py IDs & metadata exactly.
@@ -1641,7 +1642,7 @@ def build_master_excel_bytes(
             hc = ws_dash.cell(row=row_idx, column=col_i, value=h_txt)
             hc.font = font_hdr
             hc.fill = sub_fill
-            hc.alignment = Alignment(horizontal="right" if col_i >= 6 else ("center" if col_i == 5 else "left"), vertical="center")
+            hc.alignment = Alignment(horizontal="left" if col_i == 1 else "center", vertical="center")
             hc.border = border_hdr
         ws_dash.row_dimensions[row_idx].height = 20
         row_idx += 1
@@ -1682,18 +1683,13 @@ def build_master_excel_bytes(
 
                 if col_i == 5:
                     cell.number_format = "dd-mmm-yyyy"
-                    cell.alignment = Alignment(horizontal="center", vertical="center")
                 elif col_i in (6, 7):
                     cell.number_format = "#,##0"
-                    cell.alignment = Alignment(horizontal="right", vertical="center")
                 elif col_i in (8, 10):
                     cell.number_format = "+#,##0;-#,##0;0"
-                    cell.alignment = Alignment(horizontal="right", vertical="center")
                 elif col_i == 9:
                     cell.number_format = "+0.00%;-0.00%;0.00%"
-                    cell.alignment = Alignment(horizontal="right", vertical="center")
-                else:
-                    cell.alignment = Alignment(horizontal="left", vertical="center")
+                cell.alignment = Alignment(horizontal="left" if col_i == 1 else "center", vertical="center")
             ws_dash.row_dimensions[row_idx].height = 19
             row_idx += 1
         row_idx += 1
@@ -1712,7 +1708,7 @@ def build_master_excel_bytes(
             hc = ws.cell(row=1, column=col_i)
             hc.font = font_hdr
             hc.fill = top_fill if col_i in (1, 3) else sub_fill
-            hc.alignment = Alignment(horizontal="right" if col_i >= 2 else "center", vertical="center")
+            hc.alignment = Alignment(horizontal="center", vertical="center")
             hc.border = border_hdr
         ws.row_dimensions[1].height = 22
 
@@ -1723,16 +1719,20 @@ def build_master_excel_bytes(
 
         # Write descending (newest at row 2)
         desc_rows = list(reversed(rows))
+        align_center = Alignment(horizontal="center", vertical="center")
         for r_i, r in enumerate(desc_rows, start=2):
             c_dt = ws.cell(row=r_i, column=1, value=_iso_to_excel_date(r[0]))
             c_dt.number_format = "dd-mmm-yyyy"
-            c_dt.alignment = Alignment(horizontal="center")
+            c_dt.alignment = align_center
             c_vol = ws.cell(row=r_i, column=2, value=int(r[1]))
             c_oi = ws.cell(row=r_i, column=3, value=int(r[2]))
             c_chg = ws.cell(row=r_i, column=4, value=int(r[3]))
             c_vol.number_format = "#,##0"
             c_oi.number_format = "#,##0"
             c_chg.number_format = "+#,##0;-#,##0;0"
+            c_vol.alignment = align_center
+            c_oi.alignment = align_center
+            c_chg.alignment = align_center
 
         # Add clean 30-day chronological helper range in F:G + native LineChart
         chart_rows = rows[-30:]
@@ -1744,15 +1744,16 @@ def build_master_excel_bytes(
             c_fo = ws.cell(row=1, column=7, value="Open Interest (30D)")
             c_fo.font = font_hdr
             c_fo.fill = sub_fill
-            c_fo.alignment = Alignment(horizontal="right", vertical="center")
+            c_fo.alignment = Alignment(horizontal="center", vertical="center")
             ws.column_dimensions["F"].width = 14
             ws.column_dimensions["G"].width = 20
             for c_i, cr in enumerate(chart_rows, start=2):
                 cd = ws.cell(row=c_i, column=6, value=_iso_to_excel_date(cr[0]))
                 cd.number_format = "dd-mmm-yyyy"
-                cd.alignment = Alignment(horizontal="center")
+                cd.alignment = align_center
                 coi = ws.cell(row=c_i, column=7, value=int(cr[2]))
                 coi.number_format = "#,##0"
+                coi.alignment = align_center
 
             chart = LineChart()
             chart.title = f"{meta['name']} — Open Interest (Last {len(chart_rows)} Trading Days)"
@@ -1791,7 +1792,7 @@ def append_step_summary(status_payload: Dict[str, Any], latest_payload: Dict[str
             f.write("|---|---|---|---:|---:|---:|\n")
             for c in latest_payload.get("contracts", []):
                 f.write(
-                    f"| `{c['id']}` | {c['exchange']} | {c['date'] or '-'} | "
+                    f"| `{c['id']}` | {c['exchange']} | {_fmt_dd_mmm_yyyy(c['date'])} | "
                     f"{c['volume']:,} | {c['oi']:,} | {c['oi_change']:+,} ({c['oi_change_pct']:+.2f}%) |\n"
                 )
     except Exception:
@@ -1912,18 +1913,22 @@ def main() -> int:
 
     latest_payload = build_latest_summary(histories, now_iso, f"auto_sync_{args.mode}")
 
-    # 5. Optional Master Excel Workbook rebuild (skip on no-op/holiday runs unless missing or forced)
+    # 5. Master Excel Workbook rebuild (auto-rebuilds when rows change OR template version bumps)
     xlsx_bytes: Optional[bytes] = None
+    prev_tpl_ver = 0
+    if not args.dry_run:
+        prev_status = worker_download_status(api_base, sync_secret)
+        if isinstance(prev_status, dict):
+            prev_tpl_ver = int(prev_status.get("excel_template_version") or 0)
     if not args.skip_excel:
         need_excel = bool(modified_ids) or bool(args.force_excel) or bool(args.out_local)
-        if not need_excel and not args.dry_run:
-            prev_status = worker_download_status(api_base, sync_secret)
-            if not (isinstance(prev_status, dict) and prev_status.get("excel_uploaded")):
-                need_excel = True
+        if not need_excel and not args.dry_run and prev_tpl_ver < EXCEL_TEMPLATE_VERSION:
+            print(f"[OI Sync] Excel template upgraded (v{prev_tpl_ver} -> v{EXCEL_TEMPLATE_VERSION}); rebuilding Open_Interest_Master.xlsx.")
+            need_excel = True
         if need_excel:
             xlsx_bytes = build_master_excel_bytes(latest_payload, histories)
         else:
-            print("[OI Sync] No contract rows changed; skipping Open_Interest_Master.xlsx rebuild.")
+            print("[OI Sync] No contract rows changed and Excel template up-to-date; skipping Open_Interest_Master.xlsx rebuild.")
 
     # 6. Optional local dump
     if args.out_local:
@@ -2000,6 +2005,7 @@ def main() -> int:
         "contracts_updated": len(modified_ids),
         "modified_ids": modified_ids,
         "excel_uploaded": excel_uploaded,
+        "excel_template_version": EXCEL_TEMPLATE_VERSION if excel_uploaded else prev_tpl_ver,
         "cme": cme_stats,
         "ice": ice_stats,
     }
