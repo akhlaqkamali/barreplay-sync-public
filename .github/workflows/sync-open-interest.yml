@@ -1,0 +1,104 @@
+name: Sync BarReplay Open Interest (CME FTP + ICE DXY -> R2)
+
+on:
+  schedule:
+    # Final CME + ICE DXY Open Interest (Mon-Fri 15:45 UTC / 10:45-11:45 AM NY)
+    - cron: '45 15 * * 1-5'
+    # End-of-Day Preliminary Refresh (Mon-Fri 22:45 UTC, offset from R2 22:15 & News 22:30)
+    - cron: '45 22 * * 1-5'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Sync mode: daily (rolling recent weekdays) or backfill (date range)'
+        required: false
+        default: 'daily'
+        type: choice
+        options:
+          - daily
+          - backfill
+      days_back:
+        description: 'Days to re-check in daily mode (re-checks Prelim -> Final overwrites)'
+        required: false
+        default: '7'
+      start_date:
+        description: 'Backfill start date YYYY-MM-DD (e.g. 2026-01-24; used when mode=backfill)'
+        required: false
+        default: ''
+      end_date:
+        description: 'Optional end date YYYY-MM-DD (leave blank for today UTC)'
+        required: false
+        default: ''
+      skip_ice:
+        description: 'Skip ICE DXY Playwright fetch? (0 = Include ICE DXY, 1 = CME only)'
+        required: false
+        default: '0'
+        type: choice
+        options:
+          - '0'
+          - '1'
+      skip_cme:
+        description: 'Skip CME FTP fetch? (0 = Include CME, 1 = ICE DXY only)'
+        required: false
+        default: '0'
+        type: choice
+        options:
+          - '0'
+          - '1'
+      skip_excel:
+        description: 'Skip rebuilding Open_Interest_Master.xlsx? (0 = Rebuild .xlsx, 1 = JSON only)'
+        required: false
+        default: '0'
+        type: choice
+        options:
+          - '0'
+          - '1'
+
+# Least-privilege permissions (uploads to Cloudflare R2 via Worker; does not push commits)
+permissions:
+  contents: read
+
+concurrency:
+  group: barreplay-oi-sync
+  cancel-in-progress: false
+
+jobs:
+  sync-open-interest:
+    name: Sync CME + ICE Open Interest
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout sync script
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            scripts/sync_open_interest.py
+          sparse-checkout-cone-mode: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install openpyxl (for Open_Interest_Master.xlsx)
+        if: ${{ github.event.inputs.skip_excel != '1' }}
+        run: python -m pip install --quiet --disable-pip-version-check --no-cache-dir openpyxl
+
+      - name: Install Playwright & Chromium (for ICE DXY)
+        if: ${{ github.event.inputs.skip_ice != '1' }}
+        run: |
+          python -m pip install --quiet --disable-pip-version-check --no-cache-dir playwright
+          python -m playwright install --with-deps chromium
+
+      - name: Run Open Interest Sync (CME FTP + ICE DXY -> R2 oi/)
+        env:
+          BARREPLAY_API_URL: ${{ secrets.BARREPLAY_API_URL || 'https://api.barreplay.online' }}
+          SYNC_SECRET: ${{ secrets.SYNC_SECRET }}
+          OI_MODE: ${{ github.event.inputs.mode || 'daily' }}
+          OI_DAYS_BACK: ${{ github.event.inputs.days_back || '7' }}
+          OI_START_DATE: ${{ github.event.inputs.start_date }}
+          OI_END_DATE: ${{ github.event.inputs.end_date }}
+          OI_SKIP_ICE: ${{ github.event.inputs.skip_ice || '0' }}
+          OI_SKIP_CME: ${{ github.event.inputs.skip_cme || '0' }}
+          OI_SKIP_EXCEL: ${{ github.event.inputs.skip_excel || '0' }}
+        run: python -u scripts/sync_open_interest.py
