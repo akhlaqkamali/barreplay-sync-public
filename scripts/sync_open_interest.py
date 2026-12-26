@@ -506,8 +506,15 @@ def fetch_cme_updates(
 
 
 # ---------------------------------------------------------------------------
-# ICE Futures U.S. DXY Collector (Playwright Headless Chromium — Isolated)
+# ICE Futures U.S. DXY Collector (Multi-Source Playwright — Isolated)
+# Tier 1: ICE Official Product Data Page (with OneTrust consent handling)
+# Tier 2: Barchart ICE/US All-Contracts Futures Table (DX*0/futures-prices)
+# Tier 3: Barchart ICE/US Front-Month Overview (DX*0)
 # ---------------------------------------------------------------------------
+BARCHART_DX_ALL_URL = "https://www.barchart.com/futures/quotes/DX*0/futures-prices"
+BARCHART_DX_OVERVIEW_URL = "https://www.barchart.com/futures/quotes/DX*0"
+
+
 def _extract_ice_from_json_payloads(payloads: List[Any]) -> Optional[Tuple[Optional[str], int, int, int]]:
     """
     Scans captured ICE proxy JSON responses for US Dollar Index Futures contract rows.
@@ -525,7 +532,6 @@ def _extract_ice_from_json_payloads(payloads: List[Any]) -> Optional[Tuple[Optio
                 matched_rows = 0
                 found_date: Optional[str] = None
                 for item in node:
-                    # Look for Open Interest key variants used by ICE delayed markets JSON
                     oi_val = None
                     for k in ("openInterest", "open_interest", "oi", "OI", "priorOpenInterest", "prevOpenInterest"):
                         if k in item:
@@ -543,7 +549,6 @@ def _extract_ice_from_json_payloads(payloads: List[Any]) -> Optional[Tuple[Optio
                                 vol_val = max(0, pv)
                                 break
 
-                    # Exclude option strikes if mixed into the same payload
                     ctype = str(item.get("contractType") or item.get("putCall") or item.get("marketType") or "").upper()
                     if any(x in ctype for x in ("CALL", "PUT", "OPTION")):
                         continue
@@ -559,7 +564,6 @@ def _extract_ice_from_json_payloads(payloads: List[Any]) -> Optional[Tuple[Optio
                                     if dt_p:
                                         found_date = dt_p
                                         break
-                # Total DXY futures OI is typically > 5,000 contracts across front/back months
                 if matched_rows >= 1 and oi_sum >= 5000:
                     if best is None or oi_sum > best[2]:
                         best = (found_date, vol_sum, oi_sum, matched_rows)
@@ -574,13 +578,311 @@ def _extract_ice_from_json_payloads(payloads: List[Any]) -> Optional[Tuple[Optio
     return best
 
 
+def _extract_barchart_dx_json(payloads: List[Any]) -> Optional[Tuple[Optional[str], int, int, int]]:
+    """
+    Parses Barchart core-api `/proxies/core-api/v1/quotes/get` payloads for ICE/US DX futures.
+    Excludes Cash (`DXY00`, `$DXY`) and options; sums Volume & Open Interest across active DX contracts.
+    """
+    best: Optional[Tuple[Optional[str], int, int, int]] = None
+    dx_fut_re = re.compile(r"^DX[FGHJKMNQUVXZ]\d{2}$", re.IGNORECASE)
+
+    for payload in payloads:
+        rows = payload.get("data") if isinstance(payload, dict) else (payload if isinstance(payload, list) else None)
+        if not isinstance(rows, list):
+            continue
+        vol_sum = 0
+        oi_sum = 0
+        cnt = 0
+        found_date: Optional[str] = None
+        seen_syms = set()
+
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            raw_obj = row.get("raw") if isinstance(row.get("raw"), dict) else row
+            sym = str(raw_obj.get("symbol") or row.get("symbol") or "").strip().upper()
+            if not dx_fut_re.match(sym) or sym in seen_syms:
+                continue
+
+            oi_val = _parse_int_safe(raw_obj.get("openInterest") if "openInterest" in raw_obj else row.get("openInterest"))
+            vol_val = _parse_int_safe(raw_obj.get("volume") if "volume" in raw_obj else row.get("volume"))
+            if oi_val is None or oi_val < 0:
+                continue
+
+            seen_syms.add(sym)
+            oi_sum += oi_val
+            vol_sum += max(0, vol_val or 0)
+            cnt += 1
+
+            if not found_date:
+                for dk in ("tradeTime", "dailyLastPriceDate", "lastPriceDate", "date"):
+                    cand = raw_obj.get(dk) or row.get(dk)
+                    if cand:
+                        # Handle Unix timestamp or date string
+                        if isinstance(cand, (int, float)) and cand > 1_500_000_000:
+                            found_date = datetime.datetime.fromtimestamp(int(cand), tz=datetime.timezone.utc).date().isoformat()
+                            break
+                        dt_p = _parse_trade_date_str(str(cand))
+                        if dt_p:
+                            found_date = dt_p
+                            break
+
+        if cnt >= 1 and oi_sum >= 5000:
+            if best is None or oi_sum > best[2]:
+                best = (found_date, vol_sum, oi_sum, cnt)
+
+    return best
+
+
+def _try_ice_official_page(context: Any) -> Tuple[Optional[Tuple[Optional[str], int, int, int, str]], str]:
+    """Tier 1: ICE official US Dollar Index Futures data page."""
+    page = context.new_page()
+    captured_json: List[Any] = []
+
+    def on_response(resp: Any) -> None:
+        try:
+            u = resp.url.lower()
+            if resp.status == 200 and (
+                "ice/proxy" in u or "delayedmarkets" in u or "marketdata" in u or "194" in u
+            ):
+                ct = (resp.headers.get("content-type") or "").lower()
+                if "json" in ct or "text/plain" in ct:
+                    data = resp.json()
+                    if data:
+                        captured_json.append(data)
+        except Exception:
+            pass
+
+    page.on("response", on_response)
+    try:
+        page.goto(ICE_DXY_URL, wait_until="domcontentloaded", timeout=35000)
+        # Dismiss OneTrust cookie banner if shown so ICE proxy XHR fires cleanly
+        for sel in ("#onetrust-accept-btn-handler", "button:has-text('Accept All')", "button:has-text('Accept Cookies')"):
+            try:
+                btn = page.locator(sel).first
+                if btn.is_visible(timeout=2500):
+                    btn.click(timeout=2500)
+                    break
+            except Exception:
+                pass
+        try:
+            page.wait_for_selector("table tbody tr", timeout=15000)
+        except Exception:
+            pass
+        page.wait_for_timeout(3500)
+
+        dom_result = page.evaluate(
+            """() => {
+                const tables = Array.from(document.querySelectorAll('table'));
+                let best = null;
+                for (const tbl of tables) {
+                    const hdrs = Array.from(tbl.querySelectorAll('thead th, tr th')).map(th => (th.innerText || '').trim().toLowerCase());
+                    if (!hdrs.length) continue;
+                    const oiIdx = hdrs.findIndex(h => h === 'oi' || h.includes('open interest') || h.includes('open int'));
+                    if (oiIdx < 0) continue;
+                    const volIdx = hdrs.findIndex(h => h.includes('vol'));
+                    const rows = Array.from(tbl.querySelectorAll('tbody tr'));
+                    let volSum = 0, oiSum = 0, cnt = 0;
+                    for (const tr of rows) {
+                        const tds = Array.from(tr.querySelectorAll('td')).map(td => (td.innerText || '').trim());
+                        if (tds.length <= oiIdx) continue;
+                        const firstCell = (tds[0] || '').toLowerCase();
+                        if (firstCell.includes('total')) continue;
+                        const oiRaw = (tds[oiIdx] || '').replace(/,/g, '').trim();
+                        const oiNum = Number(oiRaw);
+                        if (!Number.isFinite(oiNum) || oiNum < 0 || oiRaw === '' || oiRaw === '-') continue;
+                        const volRaw = volIdx >= 0 && tds[volIdx] ? tds[volIdx].replace(/,/g, '').trim() : '0';
+                        const volNum = Number(volRaw);
+                        oiSum += Math.round(oiNum);
+                        if (Number.isFinite(volNum) && volNum > 0) volSum += Math.round(volNum);
+                        cnt++;
+                    }
+                    if (cnt > 0 && oiSum >= 5000 && (!best || oiSum > best.oiSum)) {
+                        best = { volSum, oiSum, cnt };
+                    }
+                }
+                const pageText = (document.body && document.body.innerText) ? document.body.innerText.slice(0, 6000) : '';
+                return { best, pageText };
+            }"""
+        )
+
+        json_hit = _extract_ice_from_json_payloads(captured_json)
+        if json_hit:
+            dt_iso, vol_t, oi_t, cnt = json_hit
+            return (dt_iso, vol_t, oi_t, cnt, "ice_proxy_json"), ""
+
+        if dom_result and dom_result.get("best"):
+            b = dom_result["best"]
+            dt_iso = None
+            ptxt = str(dom_result.get("pageText") or "")
+            for m in re.finditer(r"(?:as of|trade date|end of day|prior day|updated)[^\n]{0,45}", ptxt, flags=re.IGNORECASE):
+                parsed = _parse_trade_date_str(m.group(0))
+                if parsed:
+                    dt_iso = parsed
+                    break
+            return (dt_iso, int(b["volSum"]), int(b["oiSum"]), int(b["cnt"]), "ice_dom_table"), ""
+
+        return None, f"ice.com returned no valid OI rows (captured_json={len(captured_json)})"
+    except Exception as exc:
+        return None, f"ice.com error: {exc}"
+    finally:
+        try:
+            page.close()
+        except Exception:
+            pass
+
+
+def _try_barchart_dx_pages(context: Any) -> Tuple[Optional[Tuple[Optional[str], int, int, int, str]], str]:
+    """
+    Tier 2 & 3: Barchart ICE/US U.S. Dollar Index Futures (`DX*0/futures-prices` + `DX*0`).
+    Captures `/proxies/core-api/v1/quotes/get` JSON first, then falls back to DOM table / overview text.
+    """
+    errors: List[str] = []
+
+    # Tier 2: All Active DX Futures Contracts Table
+    page = context.new_page()
+    captured_json: List[Any] = []
+
+    def on_response(resp: Any) -> None:
+        try:
+            u = resp.url.lower()
+            if resp.status == 200 and ("core-api/v1/quotes" in u or "quotes/get" in u):
+                ct = (resp.headers.get("content-type") or "").lower()
+                if "json" in ct:
+                    data = resp.json()
+                    if data:
+                        captured_json.append(data)
+        except Exception:
+            pass
+
+    page.on("response", on_response)
+    try:
+        page.goto(BARCHART_DX_ALL_URL, wait_until="domcontentloaded", timeout=40000)
+        try:
+            page.wait_for_selector("table tbody tr, bc-data-grid", timeout=18000)
+        except Exception:
+            pass
+        page.wait_for_timeout(4500)
+
+        json_hit = _extract_barchart_dx_json(captured_json)
+        if json_hit:
+            dt_iso, vol_t, oi_t, cnt = json_hit
+            return (dt_iso, vol_t, oi_t, cnt, "barchart_dx_all_json"), ""
+
+        # DOM extraction (also traverses open shadow DOM inside Barchart bc-data-grid)
+        dom_res = page.evaluate(
+            """() => {
+                function collectTables(root, out) {
+                    if (!root) return;
+                    const tbls = root.querySelectorAll ? root.querySelectorAll('table') : [];
+                    for (const t of tbls) out.push(t);
+                    const all = root.querySelectorAll ? root.querySelectorAll('*') : [];
+                    for (const el of all) {
+                        if (el.shadowRoot) collectTables(el.shadowRoot, out);
+                    }
+                }
+                const tables = [];
+                collectTables(document, tables);
+                const dxRe = /\\bDX[FGHJKMNQUVXZ]\\d{2}\\b/i;
+                let best = null;
+                for (const tbl of tables) {
+                    const hdrs = Array.from(tbl.querySelectorAll('thead th, tr th')).map(th => (th.innerText || th.textContent || '').trim().toLowerCase());
+                    if (!hdrs.length) continue;
+                    const oiIdx = hdrs.findIndex(h => h.includes('open int') || h === 'oi');
+                    if (oiIdx < 0) continue;
+                    const volIdx = hdrs.findIndex(h => h.includes('vol'));
+                    const rows = Array.from(tbl.querySelectorAll('tbody tr, tr'));
+                    let volSum = 0, oiSum = 0, cnt = 0;
+                    for (const tr of rows) {
+                        const tds = Array.from(tr.querySelectorAll('td')).map(td => (td.innerText || td.textContent || '').trim());
+                        if (tds.length <= oiIdx) continue;
+                        const rowTxt = tds.join(' ');
+                        if (!dxRe.test(rowTxt)) continue;
+                        const oiNum = Number((tds[oiIdx] || '').replace(/,/g, '').trim());
+                        if (!Number.isFinite(oiNum) || oiNum < 0) continue;
+                        const volNum = volIdx >= 0 ? Number((tds[volIdx] || '').replace(/,/g, '').trim()) : 0;
+                        oiSum += Math.round(oiNum);
+                        if (Number.isFinite(volNum) && volNum > 0) volSum += Math.round(volNum);
+                        cnt++;
+                    }
+                    if (cnt > 0 && oiSum >= 5000 && (!best || oiSum > best.oiSum)) {
+                        best = { volSum, oiSum, cnt };
+                    }
+                }
+                const bodyTxt = (document.body && document.body.innerText) ? document.body.innerText.slice(0, 8000) : '';
+                return { best, bodyTxt };
+            }"""
+        )
+
+        if dom_res and dom_res.get("best"):
+            b = dom_res["best"]
+            dt_iso = None
+            btxt = str(dom_res.get("bodyTxt") or "")
+            m_hdr = re.search(r"Prices for\s+[A-Za-z]{3},?\s+([A-Za-z]{3,9}\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4})", btxt)
+            if m_hdr:
+                clean_dt = re.sub(r"(\d+)(?:st|nd|rd|th)", r"\1", m_hdr.group(1))
+                dt_iso = _parse_trade_date_str(clean_dt)
+            if not dt_iso:
+                m_short = re.search(r"\[ICE/US\]|(\d{2}/\d{2}/\d{2})\s*\[ICE/US\]", btxt)
+                if m_short and m_short.group(1):
+                    dt_iso = _parse_trade_date_str(m_short.group(1))
+            return (dt_iso, int(b["volSum"]), int(b["oiSum"]), int(b["cnt"]), "barchart_dx_all_dom"), ""
+
+        errors.append(f"barchart futures-prices had no OI rows (captured_json={len(captured_json)})")
+    except Exception as exc:
+        errors.append(f"barchart futures-prices error: {exc}")
+    finally:
+        try:
+            page.close()
+        except Exception:
+            pass
+
+    # Tier 3: Barchart Front-Month Overview Page (`DX*0`)
+    page2 = context.new_page()
+    try:
+        page2.goto(BARCHART_DX_OVERVIEW_URL, wait_until="domcontentloaded", timeout=35000)
+        page2.wait_for_timeout(3500)
+        txt = page2.evaluate("() => (document.body && document.body.innerText) ? document.body.innerText.slice(0, 12000) : ''") or ""
+        m_oi = re.search(r"Open Interest\s+([\d,]+)", txt, flags=re.IGNORECASE)
+        m_vol = re.search(r"\bVolume\s+([\d,]+)", txt, flags=re.IGNORECASE)
+        oi_v = _parse_int_safe(m_oi.group(1)) if m_oi else None
+        vol_v = _parse_int_safe(m_vol.group(1)) if m_vol else 0
+        if oi_v and oi_v >= 5000:
+            dt_iso = None
+            m_dt = re.search(r"(\d{2}/\d{2}/\d{2})\s*\[ICE/US\]", txt)
+            if m_dt:
+                dt_iso = _parse_trade_date_str(m_dt.group(1))
+            return (dt_iso, max(0, vol_v or 0), oi_v, 1, "barchart_dx_front_overview"), ""
+        errors.append("barchart overview page had no Open Interest match")
+    except Exception as exc:
+        errors.append(f"barchart overview error: {exc}")
+    finally:
+        try:
+            page2.close()
+        except Exception:
+            pass
+
+    return None, "; ".join(errors)
+
+
 def fetch_ice_dxy_playwright(fallback_trade_date: str) -> Tuple[Optional[Tuple[str, int, int]], Dict[str, Any]]:
     """
-    Loads ICE's official US Dollar Index Futures data page via Playwright,
-    capturing both `/api/sites/ice/proxy` JSON responses and the rendered HTML table.
+    Fetches ICE Futures U.S. Dollar Index (DX) Volume & Open Interest with automatic fallback:
+      1) ICE Official Data Page (`ice.com/products/194/US-Dollar-Index-Futures/data`)
+      2) Barchart ICE/US All-Contracts Table (`barchart.com/futures/quotes/DX*0/futures-prices`)
+      3) Barchart ICE/US Front-Month Overview (`barchart.com/futures/quotes/DX*0`)
     Returns ((trade_date_iso, total_volume, total_oi) or None, stats_dict).
     """
-    stats: Dict[str, Any] = {"ok": False, "method": "", "date": "", "volume": 0, "oi": 0, "contracts": 0, "error": ""}
+    stats: Dict[str, Any] = {
+        "ok": False,
+        "method": "",
+        "date": "",
+        "volume": 0,
+        "oi": 0,
+        "contracts": 0,
+        "attempts": [],
+        "error": "",
+    }
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
@@ -588,8 +890,8 @@ def fetch_ice_dxy_playwright(fallback_trade_date: str) -> Tuple[Optional[Tuple[s
         print(f"  [ice-skip] {stats['error']}", file=sys.stderr)
         return None, stats
 
-    captured_json: List[Any] = []
-    dom_result: Optional[Dict[str, Any]] = None
+    hit: Optional[Tuple[Optional[str], int, int, int, str]] = None
+    attempt_errors: List[str] = []
 
     try:
         with sync_playwright() as p:
@@ -609,104 +911,36 @@ def fetch_ice_dxy_playwright(fallback_trade_date: str) -> Tuple[Optional[Tuple[s
                 viewport={"width": 1440, "height": 900},
                 locale="en-US",
             )
-            page = context.new_page()
+            context.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
 
-            def on_response(resp: Any) -> None:
-                try:
-                    u = resp.url.lower()
-                    if resp.status == 200 and (
-                        "ice/proxy" in u or "delayedmarkets" in u or "marketdata" in u or "194" in u
-                    ):
-                        ct = (resp.headers.get("content-type") or "").lower()
-                        if "json" in ct or "text/plain" in ct:
-                            data = resp.json()
-                            if data:
-                                captured_json.append(data)
-                except Exception:
-                    pass
+            # Tier 1: ICE Official
+            hit, err1 = _try_ice_official_page(context)
+            stats["attempts"].append({"source": "ice_official", "ok": bool(hit), "error": err1})
+            if err1:
+                attempt_errors.append(err1)
 
-            page.on("response", on_response)
-            page.goto(ICE_DXY_URL, wait_until="domcontentloaded", timeout=45000)
+            # Tier 2 & 3: Barchart ICE/US Fallback
+            if not hit:
+                hit, err2 = _try_barchart_dx_pages(context)
+                stats["attempts"].append({"source": "barchart_ice_us", "ok": bool(hit), "error": err2})
+                if err2:
+                    attempt_errors.append(err2)
 
-            # Wait for contract table or proxy JSON to finish hydrating
-            try:
-                page.wait_for_selector("table tbody tr", timeout=20000)
-            except Exception:
-                pass
-            page.wait_for_timeout(4000)
-
-            # DOM table fallback extraction directly from rendered page
-            dom_result = page.evaluate(
-                """() => {
-                    const tables = Array.from(document.querySelectorAll('table'));
-                    let best = null;
-                    for (const tbl of tables) {
-                        const hdrs = Array.from(tbl.querySelectorAll('thead th, tr th')).map(th => (th.innerText || '').trim().toLowerCase());
-                        if (!hdrs.length) continue;
-                        const oiIdx = hdrs.findIndex(h => h === 'oi' || h.includes('open interest') || h.includes('open int'));
-                        if (oiIdx < 0) continue;
-                        const volIdx = hdrs.findIndex(h => h.includes('vol'));
-                        const rows = Array.from(tbl.querySelectorAll('tbody tr'));
-                        let volSum = 0, oiSum = 0, cnt = 0;
-                        for (const tr of rows) {
-                            const tds = Array.from(tr.querySelectorAll('td')).map(td => (td.innerText || '').trim());
-                            if (tds.length <= oiIdx) continue;
-                            const firstCell = (tds[0] || '').toLowerCase();
-                            if (firstCell.includes('total')) continue;
-                            const oiRaw = (tds[oiIdx] || '').replace(/,/g, '').trim();
-                            const oiNum = Number(oiRaw);
-                            if (!Number.isFinite(oiNum) || oiNum < 0 || oiRaw === '' || oiRaw === '-') continue;
-                            const volRaw = volIdx >= 0 && tds[volIdx] ? tds[volIdx].replace(/,/g, '').trim() : '0';
-                            const volNum = Number(volRaw);
-                            oiSum += Math.round(oiNum);
-                            if (Number.isFinite(volNum) && volNum > 0) volSum += Math.round(volNum);
-                            cnt++;
-                        }
-                        if (cnt > 0 && oiSum >= 5000 && (!best || oiSum > best.oiSum)) {
-                            best = { volSum, oiSum, cnt };
-                        }
-                    }
-                    const pageText = (document.body && document.body.innerText) ? document.body.innerText.slice(0, 6000) : '';
-                    return { best, pageText };
-                }"""
-            )
             browser.close()
     except Exception as exc:
-        stats["error"] = f"playwright fetch failed: {exc}"
+        err_msg = f"playwright launch/runtime error: {exc}"
+        attempt_errors.append(err_msg)
+        stats["error"] = " | ".join(attempt_errors)
         print(f"  [ice-warn] {stats['error']}", file=sys.stderr)
         return None, stats
 
-    # Prefer structured JSON payload first, then DOM table fallback
-    dt_iso: Optional[str] = None
-    vol_total = 0
-    oi_total = 0
-    row_cnt = 0
-
-    json_hit = _extract_ice_from_json_payloads(captured_json)
-    if json_hit:
-        dt_iso, vol_total, oi_total, row_cnt = json_hit
-        stats["method"] = "ice_proxy_json"
-    elif dom_result and dom_result.get("best"):
-        b = dom_result["best"]
-        vol_total = int(b.get("volSum") or 0)
-        oi_total = int(b.get("oiSum") or 0)
-        row_cnt = int(b.get("cnt") or 0)
-        stats["method"] = "ice_dom_table"
-        # Scan visible header text for an explicit "As of" / trade date
-        ptxt = str(dom_result.get("pageText") or "")
-        for m in re.finditer(r"(?:as of|trade date|end of day|prior day|updated)[^\n]{0,45}", ptxt, flags=re.IGNORECASE):
-            parsed = _parse_trade_date_str(m.group(0))
-            if parsed:
-                dt_iso = parsed
-                break
-
-    if oi_total < 5000:
-        stats["error"] = f"ICE DXY table/JSON returned no valid OI rows (captured_json={len(captured_json)})"
+    if not hit:
+        stats["error"] = " | ".join(attempt_errors) or "All ICE DXY sources returned no valid OI rows"
         print(f"  [ice-warn] {stats['error']}", file=sys.stderr)
         return None, stats
 
+    dt_iso, vol_total, oi_total, row_cnt, method = hit
     if not dt_iso:
-        # ICE Open Interest is always reported as of the latest settled trading day
         if fallback_trade_date:
             dt_iso = fallback_trade_date
         else:
@@ -717,12 +951,14 @@ def fetch_ice_dxy_playwright(fallback_trade_date: str) -> Tuple[Optional[Tuple[s
 
     stats.update({
         "ok": True,
+        "method": method,
         "date": dt_iso,
         "volume": vol_total,
         "oi": oi_total,
         "contracts": row_cnt,
+        "error": "",
     })
-    print(f"  [ice-dxy] {stats['method']} -> date={dt_iso}, vol={vol_total:,}, oi={oi_total:,} ({row_cnt} expiries)")
+    print(f"  [ice-dxy] {method} -> date={dt_iso}, vol={vol_total:,}, oi={oi_total:,} ({row_cnt} expiries)")
     return (dt_iso, vol_total, oi_total), stats
 
 
