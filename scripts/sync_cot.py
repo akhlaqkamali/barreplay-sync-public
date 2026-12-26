@@ -69,6 +69,7 @@ except ImportError:
 CFTC_ANNUAL_ZIP_URL = "https://www.cftc.gov/files/dea/history/deacot{year}.zip"
 CFTC_WEEKLY_TXT_URL = "https://www.cftc.gov/dea/newcot/deafut.txt"
 CFTC_SOCRATA_URL = "https://publicreporting.cftc.gov/resource/6dca-aqww.json"
+EXCEL_TEMPLATE_VERSION = 2  # Bump whenever Excel layout/styling changes to trigger auto-rebuild
 
 # 37 Active Instruments (All 34 from COT.xlsm + 3 CME Crypto Futures: BTC, ETH, SOL)
 INSTRUMENTS: List[Dict[str, Any]] = [
@@ -1197,6 +1198,11 @@ def build_cot_master_excel_bytes(
             ws.cell(row=rn, column=41, value=f"=IFERROR((K{rn}-MIN(K{rn}:K{e260}))/(MAX(K{rn}:K{e260})-MIN(K{rn}:K{e260})),0.5)").number_format = "0.0%"
             ws.cell(row=rn, column=42, value=f"=IFERROR((M{rn}-MIN(M{rn}:M{e260}))/(MAX(M{rn}:M{e260})-MIN(M{rn}:M{e260})),0.5)").number_format = "0.0%"
 
+            # Center-align every data cell across columns A..AP on instrument tabs
+            align_center = Alignment(horizontal="center", vertical="center")
+            for col_i in range(1, 43):
+                ws.cell(row=rn, column=col_i).alignment = align_center
+
             # Soft Highlighter Yellow (#FEF08A) + Black Text ONLY on Data Cells in C, D, J, AG
             for y_col in inst_yellow_cols:
                 yc = ws.cell(row=rn, column=y_col)
@@ -1268,19 +1274,19 @@ def build_cot_master_excel_bytes(
 
             short_lbl = item["short"]
             row_defs = [
-                (item["name"], "@", "left"),                                                         # 1  A
-                (f"={ref('A3')}" if has_rows else "-", "dd-mmm-yyyy", "center"),                     # 2  B
-                (f"={ref('C3')}" if has_rows else 0, "#,##0", "right"),                              # 3  C (Yellow)
-                (f"={ref('D3')}" if has_rows else 0, "#,##0", "right"),                              # 4  D (Yellow)
-                (f"={ref('J3')}" if has_rows else 0, "+#,##0;-#,##0;0", "right"),                    # 5  E (Yellow)
-                (f"={ref('AG3')}" if has_rows else 0, "+#,##0;-#,##0;0", "right"),                   # 6  F (Yellow)
-                (f"={ref('Y3')}" if has_rows else 0, "+#,##0;-#,##0;0", "right"),                    # 7  G
-                (f"=IFERROR({ref('C3')}/({ref('C3')}+{ref('D3')}),0.5)" if has_rows else 0.5, "0.0%", "right"),  # 8  H
-                (f"=IFERROR({ref('D3')}/({ref('C3')}+{ref('D3')}),0.5)" if has_rows else 0.5, "0.0%", "right"),  # 9  I
-                (f"={ref('AB3')}" if has_rows else 0, "+#,##0;-#,##0;0", "right"),                   # 10 J
-                (f"={ref('AE3')}" if has_rows else 0, "+#,##0;-#,##0;0", "right"),                   # 11 K
-                (f"={ref('AH3')}" if has_rows else "-", "@", "center"),                              # 12 L
-                (f"=IFERROR(({ref('AG3')}/{ref('AF3')})*100,0)" if has_rows else 0, "0.0", "right"), # 13 M
+                (item["name"], "@", "left"),                                                          # 1  A (Left)
+                (f"={ref('A3')}" if has_rows else "-", "dd-mmm-yyyy", "center"),                      # 2  B
+                (f"={ref('C3')}" if has_rows else 0, "#,##0", "center"),                              # 3  C (Yellow)
+                (f"={ref('D3')}" if has_rows else 0, "#,##0", "center"),                              # 4  D (Yellow)
+                (f"={ref('J3')}" if has_rows else 0, "+#,##0;-#,##0;0", "center"),                    # 5  E (Yellow)
+                (f"={ref('AG3')}" if has_rows else 0, "+#,##0;-#,##0;0", "center"),                   # 6  F (Yellow)
+                (f"={ref('Y3')}" if has_rows else 0, "+#,##0;-#,##0;0", "center"),                    # 7  G
+                (f"=IFERROR({ref('C3')}/({ref('C3')}+{ref('D3')}),0.5)" if has_rows else 0.5, "0.0%", "center"),  # 8  H
+                (f"=IFERROR({ref('D3')}/({ref('C3')}+{ref('D3')}),0.5)" if has_rows else 0.5, "0.0%", "center"),  # 9  I
+                (f"={ref('AB3')}" if has_rows else 0, "+#,##0;-#,##0;0", "center"),                   # 10 J
+                (f"={ref('AE3')}" if has_rows else 0, "+#,##0;-#,##0;0", "center"),                   # 11 K
+                (f"={ref('AH3')}" if has_rows else "-", "@", "center"),                               # 12 L
+                (f"=IFERROR(({ref('AG3')}/{ref('AF3')})*100,0)" if has_rows else 0, "0.0", "center"), # 13 M
                 (_sig_formula("O3", short_lbl) if has_rows else "-", "@", "center"),                 # 14 N
                 (_sig_formula("P3", short_lbl) if has_rows else "-", "@", "center"),                 # 15 O
                 (_sig_formula("S3", short_lbl) if has_rows else "-", "@", "center"),                 # 16 P
@@ -1365,7 +1371,7 @@ def append_step_summary(status_payload: Dict[str, Any], latest_payload: Dict[str
                 r52 = f"{c['cot_rsi_52w']:.1f}%" if c.get("cot_rsi_52w") is not None else "-"
                 w3 = f"{c['wilco_3y_nc']:.1f}%" if c.get("wilco_3y_nc") is not None else "-"
                 f.write(
-                    f"| **{c['name']}** | {c['category']} | {c['date'] or '-'} | "
+                    f"| **{c['name']}** | {c['category']} | {_fmt_dd_mmm_yyyy(c['date'])} | "
                     f"{c['net_nc']:+,} | {c['net_nc_change']:+,} | {c['nc_long_pct']:.1f}% | {c['nc_short_pct']:.1f}% | "
                     f"{r52} | {w3} |\n"
                 )
@@ -1435,18 +1441,22 @@ def main() -> int:
 
     latest_payload, series_by_id = build_latest_cot_summary(histories, now_iso, f"cftc_legacy_{effective_mode}")
 
-    # 4. Build self-contained COT_Report_Master.xlsx (live formulas, 37 instruments)
+    # 4. Build self-contained COT_Report_Master.xlsx (auto-rebuilds when rows change OR template version bumps)
     xlsx_bytes: Optional[bytes] = None
+    prev_tpl_ver = 0
+    if not args.dry_run:
+        prev_status = worker_download_status(api_base, sync_secret)
+        if isinstance(prev_status, dict):
+            prev_tpl_ver = int(prev_status.get("excel_template_version") or 0)
     if not args.skip_excel:
         need_excel = bool(modified_ids) or bool(args.force_excel) or bool(args.out_local)
-        if not need_excel and not args.dry_run:
-            prev_status = worker_download_status(api_base, sync_secret)
-            if not (isinstance(prev_status, dict) and prev_status.get("excel_uploaded")):
-                need_excel = True
+        if not need_excel and not args.dry_run and prev_tpl_ver < EXCEL_TEMPLATE_VERSION:
+            print(f"[COT Sync] Excel template upgraded (v{prev_tpl_ver} -> v{EXCEL_TEMPLATE_VERSION}); rebuilding COT_Report_Master.xlsx.")
+            need_excel = True
         if need_excel:
             xlsx_bytes = build_cot_master_excel_bytes(latest_payload, histories)
         else:
-            print("[COT Sync] No rows changed; skipping COT_Report_Master.xlsx rebuild.")
+            print("[COT Sync] No rows changed and Excel template up-to-date; skipping COT_Report_Master.xlsx rebuild.")
 
     # 5. Optional local dump
     if args.out_local:
@@ -1528,6 +1538,7 @@ def main() -> int:
         "instruments_updated": len(modified_ids),
         "modified_ids": modified_ids,
         "excel_uploaded": excel_uploaded,
+        "excel_template_version": EXCEL_TEMPLATE_VERSION if excel_uploaded else prev_tpl_ver,
         "cftc": fetch_stats,
     }
 
