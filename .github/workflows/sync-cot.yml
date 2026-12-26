@@ -1,0 +1,86 @@
+name: Sync BarReplay COT Report (CFTC Legacy Futures-Only -> R2)
+
+on:
+  schedule:
+    # Friday 20:00 UTC (catches 3:30 PM EDT release + 30m buffer)
+    - cron: '0 20 * * 5'
+    # Friday 21:00 UTC (catches 3:30 PM EST release + any CFTC publish delay)
+    - cron: '0 21 * * 5'
+    # Monday 22:00 UTC (catches Friday U.S. holiday releases shifted to Monday 3:30 PM ET)
+    - cron: '0 22 * * 1'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Sync mode: weekly (current+prior year + Friday deafut.txt; auto-backfills if R2 empty) or backfill (multi-year)'
+        required: false
+        default: 'weekly'
+        type: choice
+        options:
+          - weekly
+          - backfill
+      years_back:
+        description: 'Number of historical years in backfill mode (default: 6 for full 5Y Wilco & 52W COT RSI)'
+        required: false
+        default: '6'
+      start_year:
+        description: 'Optional explicit backfill start year YYYY (e.g. 2020; overrides years_back when mode=backfill)'
+        required: false
+        default: ''
+      skip_excel:
+        description: 'Skip rebuilding COT_Report_Master.xlsx? (0 = Rebuild .xlsx, 1 = JSON only)'
+        required: false
+        default: '0'
+        type: choice
+        options:
+          - '0'
+          - '1'
+      force_excel:
+        description: 'Force rebuild COT_Report_Master.xlsx even if 0 rows changed? (0 = No, 1 = Force)'
+        required: false
+        default: '0'
+        type: choice
+        options:
+          - '0'
+          - '1'
+
+# Least-privilege permissions (uploads to Cloudflare R2 via Worker; does not push commits)
+permissions:
+  contents: read
+
+concurrency:
+  group: barreplay-cot-sync
+  cancel-in-progress: false
+
+jobs:
+  sync-cot:
+    name: Sync CFTC COT Report (37 Instruments)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout COT sync script
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            scripts/sync_cot.py
+          sparse-checkout-cone-mode: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install openpyxl (for COT_Report_Master.xlsx)
+        if: ${{ github.event.inputs.skip_excel != '1' }}
+        run: python -m pip install --quiet --disable-pip-version-check --no-cache-dir openpyxl
+
+      - name: Run CFTC COT Report Sync (34 Classic + BTC/ETH/SOL -> R2 cot/)
+        env:
+          BARREPLAY_API_URL: ${{ secrets.BARREPLAY_API_URL || 'https://api.barreplay.online' }}
+          SYNC_SECRET: ${{ secrets.SYNC_SECRET }}
+          COT_MODE: ${{ github.event.inputs.mode || 'weekly' }}
+          COT_YEARS_BACK: ${{ github.event.inputs.years_back || '6' }}
+          COT_START_YEAR: ${{ github.event.inputs.start_year }}
+          COT_SKIP_EXCEL: ${{ github.event.inputs.skip_excel || '0' }}
+          COT_FORCE_EXCEL: ${{ github.event.inputs.force_excel || '0' }}
+        run: python -u scripts/sync_cot.py
