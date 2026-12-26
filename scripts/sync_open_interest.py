@@ -138,6 +138,19 @@ def worker_download_json(api_base: str, sync_secret: str, contract_id: str) -> O
     return None
 
 
+def worker_download_status(api_base: str, sync_secret: str) -> Optional[Dict[str, Any]]:
+    url = f"{api_base.rstrip('/')}/api/oi/status"
+    headers = {"User-Agent": "BarReplay-OI-Sync/1.0", "Accept": "application/json"}
+    if sync_secret:
+        headers["X-Sync-Secret"] = sync_secret
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return None
+
+
 def worker_upload_bytes(api_base: str, sync_secret: str, r2_key: str, raw_bytes: bytes, content_type: str) -> None:
     url = f"{api_base.rstrip('/')}/api/oi/upload?key={urllib.parse.quote(r2_key, safe='/')}"
     req = urllib.request.Request(
@@ -823,7 +836,7 @@ def _try_barchart_dx_pages(context: Any) -> Tuple[Optional[Tuple[Optional[str], 
                 clean_dt = re.sub(r"(\d+)(?:st|nd|rd|th)", r"\1", m_hdr.group(1))
                 dt_iso = _parse_trade_date_str(clean_dt)
             if not dt_iso:
-                m_short = re.search(r"\[ICE/US\]|(\d{2}/\d{2}/\d{2})\s*\[ICE/US\]", btxt)
+                m_short = re.search(r"(\d{2}/\d{2}/\d{2})\s*\[ICE/US\]", btxt)
                 if m_short and m_short.group(1):
                     dt_iso = _parse_trade_date_str(m_short.group(1))
             return (dt_iso, int(b["volSum"]), int(b["oiSum"]), int(b["cnt"]), "barchart_dx_all_dom"), ""
@@ -940,7 +953,9 @@ def fetch_ice_dxy_playwright(fallback_trade_date: str) -> Tuple[Optional[Tuple[s
         return None, stats
 
     dt_iso, vol_total, oi_total, row_cnt, method = hit
+    used_fallback_date = False
     if not dt_iso:
+        used_fallback_date = True
         if fallback_trade_date:
             dt_iso = fallback_trade_date
         else:
@@ -953,6 +968,7 @@ def fetch_ice_dxy_playwright(fallback_trade_date: str) -> Tuple[Optional[Tuple[s
         "ok": True,
         "method": method,
         "date": dt_iso,
+        "used_fallback_date": used_fallback_date,
         "volume": vol_total,
         "oi": oi_total,
         "contracts": row_cnt,
@@ -1299,6 +1315,7 @@ def main() -> int:
     parser.add_argument("--skip-ice", action="store_true", default=(os.environ.get("OI_SKIP_ICE") == "1"))
     parser.add_argument("--skip-cme", action="store_true", default=(os.environ.get("OI_SKIP_CME") == "1"))
     parser.add_argument("--skip-excel", action="store_true", default=(os.environ.get("OI_SKIP_EXCEL") == "1"))
+    parser.add_argument("--force-excel", action="store_true", default=(os.environ.get("OI_FORCE_EXCEL") == "1"), help="Force rebuilding Open_Interest_Master.xlsx even if 0 contracts changed")
     parser.add_argument("--dry-run", action="store_true", help="Fetch and merge without uploading to Worker")
     parser.add_argument("--out-local", default="", help="Optional local folder to save JSON & .xlsx outputs")
     args = parser.parse_args()
@@ -1337,7 +1354,23 @@ def main() -> int:
         ice_hit, ice_stats = fetch_ice_dxy_playwright(cme_stats.get("latest_trade_date", ""))
         if ice_hit:
             dxy_dt, dxy_vol, dxy_oi = ice_hit
-            incoming_by_cid.setdefault("DXY", {})[dxy_dt] = (dxy_vol, dxy_oi)
+            # Guard against stamping yesterday's unchanged ICE data onto a newer fallback date during ICE holidays/delays
+            dxy_existing = histories.get("DXY", [])
+            is_stale_fallback_dup = (
+                bool(ice_stats.get("used_fallback_date"))
+                and bool(dxy_existing)
+                and dxy_dt > str(dxy_existing[-1][0])
+                and int(dxy_existing[-1][1]) == int(dxy_vol)
+                and int(dxy_existing[-1][2]) == int(dxy_oi)
+            )
+            if is_stale_fallback_dup:
+                ice_stats["skipped_duplicate_fallback"] = True
+                print(
+                    f"  [ice-skip] Unchanged DXY (vol={dxy_vol:,}, oi={dxy_oi:,}) with fallback date {dxy_dt} "
+                    f"matches prior row {dxy_existing[-1][0]}; skipping duplicate insert."
+                )
+            else:
+                incoming_by_cid.setdefault("DXY", {})[dxy_dt] = (dxy_vol, dxy_oi)
 
     # 4. Merge histories & track modified contracts
     modified_ids: List[str] = []
@@ -1353,10 +1386,18 @@ def main() -> int:
 
     latest_payload = build_latest_summary(histories, now_iso, f"auto_sync_{args.mode}")
 
-    # 5. Optional Master Excel Workbook rebuild
+    # 5. Optional Master Excel Workbook rebuild (skip on no-op/holiday runs unless missing or forced)
     xlsx_bytes: Optional[bytes] = None
     if not args.skip_excel:
-        xlsx_bytes = build_master_excel_bytes(latest_payload, histories)
+        need_excel = bool(modified_ids) or bool(args.force_excel) or bool(args.out_local)
+        if not need_excel and not args.dry_run:
+            prev_status = worker_download_status(api_base, sync_secret)
+            if not (isinstance(prev_status, dict) and prev_status.get("excel_uploaded")):
+                need_excel = True
+        if need_excel:
+            xlsx_bytes = build_master_excel_bytes(latest_payload, histories)
+        else:
+            print("[OI Sync] No contract rows changed; skipping Open_Interest_Master.xlsx rebuild.")
 
     # 6. Optional local dump
     if args.out_local:
