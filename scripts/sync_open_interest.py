@@ -48,6 +48,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -63,7 +64,12 @@ except ImportError:
 NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 CME_FTP_HOST = "ftp.cmegroup.com"
 CME_FTP_DIR = "/pub/daily_volume"
+ICE_REPORT_114_URL = "https://www.ice.com/report/114"
 ICE_DXY_URL = "https://www.ice.com/products/194/US-Dollar-Index-Futures/data"
+# Clean continuous DXY history start date (drops legacy 2024 Excel gap rows)
+DXY_MIN_DATE = (os.environ.get("OI_DXY_MIN_DATE") or "2026-12-01").strip()
+# Max calendar-day gap allowed when computing fallback OI delta (prevents multi-month gap spikes)
+MAX_FALLBACK_DELTA_GAP_DAYS = 14
 
 # 26 Active Contracts (1 ICE + 25 CME Futures)
 # Matches migrate_oi_excel.py IDs & metadata exactly.
@@ -219,21 +225,56 @@ def _parse_trade_date_str(text: str) -> Optional[str]:
                 return datetime.date(yr, mo, dy).isoformat()
             except ValueError:
                 pass
-    for fmt in ("%b %d, %Y", "%B %d, %Y", "%d %b %Y", "%d %B %Y", "%m/%d/%y"):
-        m_txt = re.search(r"([A-Za-z]{3,9}\s+\d{1,2},?\s+\d{4}|\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}|\d{1,2}/\d{1,2}/\d{2})", s)
-        if m_txt:
-            cand = m_txt.group(1).replace(",", "")
+    m_txt = re.search(
+        r"([A-Za-z]{3,9}\s+\d{1,2},?\s+\d{4}|\d{1,2}[\s/\-][A-Za-z]{3,9}[\s/\-]\d{2,4}|\d{1,2}/\d{1,2}/\d{2})",
+        s,
+    )
+    if m_txt:
+        cand = re.sub(r"\s+", " ", m_txt.group(1).replace(",", "").strip())
+        for fmt in (
+            "%b %d %Y",
+            "%B %d %Y",
+            "%d %b %Y",
+            "%d %B %Y",
+            "%d-%b-%Y",
+            "%d/%b/%Y",
+            "%d-%B-%Y",
+            "%d-%b-%y",
+            "%d/%b/%y",
+            "%m/%d/%y",
+        ):
             try:
-                return datetime.datetime.strptime(cand, fmt.replace(",", "")).date().isoformat()
+                return datetime.datetime.strptime(cand, fmt).date().isoformat()
             except ValueError:
                 continue
     return None
 
 
-def parse_cme_daily_volume_xlsx(xlsx_bytes: bytes, fallback_date: Optional[str] = None) -> Tuple[Optional[str], Dict[str, Tuple[int, int]]]:
+def _col_letter_to_idx(col: str) -> int:
+    idx = 0
+    for ch in col.upper():
+        if "A" <= ch <= "Z":
+            idx = idx * 26 + (ord(ch) - ord("A") + 1)
+    return idx
+
+
+def _idx_to_col_letter(idx: int) -> str:
+    out = []
+    n = max(1, int(idx))
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        out.append(chr(ord("A") + rem))
+    return "".join(reversed(out))
+
+
+def parse_cme_daily_volume_xlsx(
+    xlsx_bytes: bytes, fallback_date: Optional[str] = None
+) -> Tuple[Optional[str], Dict[str, Tuple[int, int, Optional[int]]]]:
     """
     Parses CME FTP `daily_volume[_YYYYMMDD].xlsx` Sheet 2 (`Vol and OI by Product`).
-    Returns (trade_date_iso, {contract_id: (total_volume, open_interest)}).
+    Returns (trade_date_iso, {contract_id: (total_volume, open_interest, official_oi_change_or_None)}).
+    Reads CME's official Change column directly so Preliminary -> Final clearing adjustments
+    match cmegroup.com down to the exact contract.
     """
     with zipfile.ZipFile(io.BytesIO(xlsx_bytes), "r") as zf:
         names = set(zf.namelist())
@@ -278,9 +319,10 @@ def parse_cme_daily_volume_xlsx(xlsx_bytes: bytes, fallback_date: Optional[str] 
         col_fo = "E"
         col_vol = "J"
         col_oi = "L"
+        col_oi_chg: Optional[str] = "M"
 
-        results: Dict[str, Tuple[int, int]] = {}
-        iron_ore_candidates: List[Tuple[int, int, str]] = []
+        results: Dict[str, Tuple[int, int, Optional[int]]] = {}
+        iron_ore_candidates: List[Tuple[int, int, Optional[int], str]] = []
 
         for row_el in sheet_data.findall(f"{{{NS_MAIN}}}row"):
             r_num = int(row_el.attrib.get("r", "0") or 0)
@@ -319,17 +361,31 @@ def parse_cme_daily_volume_xlsx(xlsx_bytes: bytes, fallback_date: Optional[str] 
                             trade_date = parsed_dt
                 row_vals_lower = {k: v.lower().replace("\n", " ") for k, v in cols.items()}
                 if any("commodity indicator" in v for v in row_vals_lower.values()):
+                    detected_chg: Optional[str] = None
                     for k, v in row_vals_lower.items():
-                        if "commodity indicator" in v:
+                        v_clean = " ".join(v.split())
+                        if "commodity indicator" in v_clean:
                             col_code = k
-                        elif "product description" in v:
+                        elif "product description" in v_clean:
                             col_desc = k
-                        elif "future/option" in v:
+                        elif "future/option" in v_clean:
                             col_fo = k
-                        elif "total" in v and "volume" in v:
+                        elif "total" in v_clean and "volume" in v_clean:
                             col_vol = k
-                        elif "open" in v and "interest" in v:
+                        elif ("open" in v_clean and "interest" in v_clean) and ("change" not in v_clean and "chg" not in v_clean):
                             col_oi = k
+                        elif (
+                            ("open" in v_clean and "interest" in v_clean and ("change" in v_clean or "chg" in v_clean))
+                            or ("oi" in v_clean and ("change" in v_clean or "chg" in v_clean))
+                            or v_clean in ("change", "chg", "oi change", "oi chg", "net change", "change in open interest")
+                        ):
+                            detected_chg = k
+                    if detected_chg is None and col_oi:
+                        next_col = _idx_to_col_letter(_col_letter_to_idx(col_oi) + 1)
+                        nxt_hdr = " ".join((row_vals_lower.get(next_col) or "").split())
+                        if "change" in nxt_hdr or "chg" in nxt_hdr or "diff" in nxt_hdr:
+                            detected_chg = next_col
+                    col_oi_chg = detected_chg
                     continue
 
             fo = (cols.get(col_fo) or "").strip().upper()
@@ -343,6 +399,7 @@ def parse_cme_daily_volume_xlsx(xlsx_bytes: bytes, fallback_date: Optional[str] 
             if oi is None or oi < 0:
                 continue
             vol_val = max(0, vol) if vol is not None else 0
+            oi_chg_val: Optional[int] = _parse_int_safe(cols.get(col_oi_chg)) if col_oi_chg else None
 
             # Primary exact Commodity Indicator match
             cid = CME_CODE_TO_ID.get(code)
@@ -350,18 +407,18 @@ def parse_cme_daily_volume_xlsx(xlsx_bytes: bytes, fallback_date: Optional[str] 
                 # If duplicate code ever appears, keep the row with larger OI
                 prev = results.get(cid)
                 if prev is None or oi > prev[1]:
-                    results[cid] = (vol_val, oi)
+                    results[cid] = (vol_val, oi, oi_chg_val)
                 continue
 
             # Fallback Iron Ore detector (handles TIO / ICT / 62% Fe CFR China Platts/TSI)
             if code in CME_IRON_ORE_CODES or ("IRON ORE" in desc and "62%" in desc and "SPREAD" not in desc and "SWAP" not in desc):
-                iron_ore_candidates.append((oi, vol_val, f"{code}:{desc}"))
+                iron_ore_candidates.append((oi, vol_val, oi_chg_val, f"{code}:{desc}"))
 
         if "IRON_ORE" not in results and iron_ore_candidates:
             iron_ore_candidates.sort(key=lambda x: x[0], reverse=True)
-            best_oi, best_vol, _lbl = iron_ore_candidates[0]
+            best_oi, best_vol, best_chg, _lbl = iron_ore_candidates[0]
             if best_oi > 0:
-                results["IRON_ORE"] = (best_vol, best_oi)
+                results["IRON_ORE"] = (best_vol, best_oi, best_chg)
 
         return (trade_date or fallback_date), results
 
@@ -437,10 +494,10 @@ def fetch_cme_updates(
     days_back: int,
     start_date_str: str,
     end_date_str: str,
-) -> Tuple[Dict[str, Dict[str, Tuple[int, int]]], Dict[str, Any]]:
+) -> Tuple[Dict[str, Dict[str, Tuple[int, int, Optional[int]]]], Dict[str, Any]]:
     """
     Fetches CME daily_volume workbooks via anonymous FTP.
-    Returns (updates_by_cid_date: {cid: {date_iso: (vol, oi)}}, stats_dict).
+    Returns (updates_by_cid_date: {cid: {date_iso: (vol, oi, official_oi_chg)}}, stats_dict).
     """
     today_utc = datetime.datetime.now(datetime.timezone.utc).date()
     end_d = datetime.date.fromisoformat(end_date_str) if end_date_str else today_utc
@@ -451,7 +508,7 @@ def fetch_cme_updates(
         start_d = end_d - datetime.timedelta(days=max(1, days_back))
 
     weekdays = iter_weekdays(start_d, end_d)
-    updates: Dict[str, Dict[str, Tuple[int, int]]] = {}
+    updates: Dict[str, Dict[str, Tuple[int, int, Optional[int]]]] = {}
     stats: Dict[str, Any] = {
         "files_checked": 0,
         "files_ok": 0,
@@ -645,6 +702,308 @@ def _extract_barchart_dx_json(payloads: List[Any]) -> Optional[Tuple[Optional[st
                 best = (found_date, vol_sum, oi_sum, cnt)
 
     return best
+
+
+# ---------------------------------------------------------------------------
+# ICE Report 114 Collector (https://www.ice.com/report/114)
+# Authoritative ICE Futures U.S. Preliminary Open Interest Report PDF/HTML:
+#   Section: DX-US DOLLAR INDEX FUTURES -> "Totals for DX" -> (OI, OI Change)
+# Uses pypdf if installed, with a pure-Python stdlib FlateDecode PDF parser
+# fallback so it works with zero extra pip dependencies in GitHub Actions.
+# ---------------------------------------------------------------------------
+def _unescape_pdf_literal(raw: bytes) -> str:
+    out = bytearray()
+    i = 0
+    n = len(raw)
+    while i < n:
+        b = raw[i]
+        if b == 92 and i + 1 < n:  # backslash
+            nxt = raw[i + 1]
+            if nxt in (40, 41, 92):  # (, ), \
+                out.append(nxt)
+                i += 2
+            elif nxt == 110:  # n
+                out.append(10)
+                i += 2
+            elif nxt == 114:  # r
+                out.append(13)
+                i += 2
+            elif nxt == 116:  # t
+                out.append(9)
+                i += 2
+            elif nxt in (10, 13):  # line continuation
+                i += 2
+            elif 48 <= nxt <= 55:  # octal escape
+                oct_digits = raw[i + 1:i + 4]
+                m = re.match(rb"[0-7]{1,3}", oct_digits)
+                if m:
+                    out.append(int(m.group(0), 8) & 0xFF)
+                    i += 1 + len(m.group(0))
+                else:
+                    out.append(nxt)
+                    i += 2
+            else:
+                out.append(nxt)
+                i += 2
+        else:
+            out.append(b)
+            i += 1
+    return out.decode("latin-1", errors="ignore")
+
+
+def _extract_pdf_text_tokens_stdlib(pdf_bytes: bytes) -> List[str]:
+    """
+    Pure-Python stdlib PDF text extractor for FlateDecode content streams.
+    Scans decompressed streams for text operators (Tj, TJ) and returns per-stream
+    joined text blocks. Fast enough for 273-page ICE Report 114 (<0.5s).
+    """
+    chunks: List[str] = []
+    try:
+        from pypdf import PdfReader  # type: ignore
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        for idx, pg in enumerate(reader.pages):
+            txt = pg.extract_text() or ""
+            if idx < 3 or "Totals for DX" in txt or "DX-US DOLLAR INDEX" in txt or "US DOLLAR INDEX FUTURES" in txt:
+                chunks.append(txt)
+        if chunks:
+            return chunks
+    except Exception:
+        pass
+
+    for m in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", pdf_bytes, re.DOTALL):
+        raw_stream = m.group(1)
+        data: Optional[bytes] = None
+        if b"BT" in raw_stream and (b"Tj" in raw_stream or b"TJ" in raw_stream):
+            data = raw_stream
+        else:
+            try:
+                dec = zlib.decompress(raw_stream)
+                if b"BT" in dec and (b"Tj" in dec or b"TJ" in dec):
+                    data = dec
+            except Exception:
+                try:
+                    dec = zlib.decompress(raw_stream, -zlib.MAX_WBITS)
+                    if b"BT" in dec and (b"Tj" in dec or b"TJ" in dec):
+                        data = dec
+                except Exception:
+                    continue
+        if not data:
+            continue
+
+        is_relevant = (
+            len(chunks) < 3
+            or b"Totals for DX" in data
+            or b"US DOLLAR INDEX" in data
+            or b"DX-" in data
+            or b"Trade Date" in data
+            or b"TRADE DATE" in data
+        )
+        if not is_relevant:
+            continue
+
+        parts: List[str] = []
+        for tok in re.finditer(rb"\((?:\\.|[^\\()])*\)|\[(?:[^\[\]]|\((?:\\.|[^\\()])*\))*\]\s*TJ", data):
+            seg = tok.group(0)
+            if seg.startswith(b"["):
+                inner = []
+                for lit in re.finditer(rb"\(((?:\\.|[^\\()])*)\)", seg):
+                    inner.append(_unescape_pdf_literal(lit.group(1)))
+                if inner:
+                    parts.append("".join(inner))
+            else:
+                parts.append(_unescape_pdf_literal(seg[1:-1]))
+        if parts:
+            chunks.append(" ".join(parts))
+
+    return chunks
+
+
+def parse_ice_report_114_bytes(
+    raw_bytes: bytes, content_type: str = ""
+) -> Optional[Tuple[Optional[str], int, int, int]]:
+    """
+    Parses ICE Report 114 (`https://www.ice.com/report/114`) PDF or HTML response.
+    Extracts:
+      - trade_date_iso (if found in report header)
+      - total_oi (from `Totals for DX` row, or sum of `DX <MONYY>` expiry rows)
+      - oi_change (exact `Open Interest Change` from `Totals for DX` row, or sum of expiry rows)
+      - contract_count (number of DX expiry rows found)
+    Returns (trade_date_iso_or_None, total_oi, oi_change, contract_count) or None.
+    """
+    if not raw_bytes:
+        return None
+
+    is_pdf = raw_bytes[:5] == b"%PDF-" or "pdf" in (content_type or "").lower()
+    if is_pdf:
+        text_blocks = _extract_pdf_text_tokens_stdlib(raw_bytes)
+        full_text = "\n".join(text_blocks)
+    else:
+        html_txt = raw_bytes.decode("utf-8", errors="ignore")
+        full_text = re.sub(r"<[^>]+>", " ", html_txt)
+
+    if not full_text:
+        return None
+
+    dt_iso: Optional[str] = None
+    for pat in (
+        r"(?:Trade\s*Date|Report\s*Date|As\s*of\s*Date|Business\s*Date)\s*[:\-]?\s*([A-Za-z]{3,9}\s+\d{1,2},?\s+\d{4}|\d{1,2}[/\-][A-Za-z]{3}[/\-]\d{2,4}|\d{1,2}/\d{1,2}/\d{2,4}|\d{4}-\d{2}-\d{2})",
+        r"Preliminary\s+Open\s+Interest[^\n]{0,80}?(\d{1,2}[/\-][A-Za-z]{3}[/\-]\d{2,4}|[A-Za-z]{3,9}\s+\d{1,2},?\s+\d{4}|\d{1,2}/\d{1,2}/\d{4})",
+    ):
+        m_dt = re.search(pat, full_text[:12000], re.IGNORECASE)
+        if m_dt:
+            dt_iso = _parse_trade_date_str(m_dt.group(1))
+            if dt_iso:
+                break
+
+    norm = re.sub(r"[ \t\r\n]+", " ", full_text)
+
+    sec_m = re.search(
+        r"DX\s*-\s*US\s+DOLLAR\s+INDEX\s+FUTURES(.{0,3500}?)Totals\s+for\s+DX\s+([\d,]+)\s+([+\-\(\)\d,]+)",
+        norm,
+        re.IGNORECASE,
+    )
+    if sec_m:
+        body_block = sec_m.group(1)
+        tot_oi = _parse_int_safe(sec_m.group(2))
+        tot_chg = _parse_int_safe(sec_m.group(3))
+        exp_matches = re.findall(r"\bDX\s+(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\d{2}\b", body_block, re.IGNORECASE)
+        if tot_oi is not None and tot_oi > 0 and tot_chg is not None:
+            return (dt_iso, tot_oi, tot_chg, max(1, len(exp_matches)))
+
+    tot_m = re.search(r"Totals\s+for\s+DX\s+([\d,]+)\s+([+\-\(\)\d,]+)", norm, re.IGNORECASE)
+    if tot_m:
+        tot_oi = _parse_int_safe(tot_m.group(1))
+        tot_chg = _parse_int_safe(tot_m.group(2))
+        if tot_oi is not None and tot_oi > 0 and tot_chg is not None:
+            return (dt_iso, tot_oi, tot_chg, 1)
+
+    row_matches = re.findall(
+        r"\bDX\s+(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\d{2}\s+([\d,]+)\s+([+\-\(\)\d,]+)",
+        norm,
+        re.IGNORECASE,
+    )
+    if row_matches:
+        sum_oi = 0
+        sum_chg = 0
+        valid_cnt = 0
+        for oi_s, chg_s in row_matches:
+            oi_v = _parse_int_safe(oi_s)
+            chg_v = _parse_int_safe(chg_s)
+            if oi_v is not None and oi_v >= 0:
+                sum_oi += oi_v
+                sum_chg += (chg_v if chg_v is not None else 0)
+                valid_cnt += 1
+        if sum_oi > 0 and valid_cnt > 0:
+            return (dt_iso, sum_oi, sum_chg, valid_cnt)
+
+    return None
+
+
+def _try_ice_report_114(
+    context: Any = None,
+) -> Tuple[Optional[Tuple[Optional[str], int, int, int, str]], str]:
+    """
+    Tier 1: Authoritative ICE Futures U.S. Report 114 (`https://www.ice.com/report/114`).
+    Returns ((trade_date_iso_or_None, total_oi, official_oi_change, contract_count, method), err_msg).
+    Tries direct HTTP first, then Playwright browser context request (inherits Akamai/session cookies).
+    """
+    errors: List[str] = []
+
+    try:
+        req = urllib.request.Request(
+            ICE_REPORT_114_URL,
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                ),
+                "Accept": "application/pdf,text/html,application/xhtml+xml,*/*;q=0.8",
+                "Accept-Language": "en-US,en;q=0.9",
+                "Referer": "https://www.ice.com/marketdata/reports/114",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=35) as resp:
+            ctype = resp.headers.get("Content-Type", "")
+            raw = resp.read()
+            parsed = parse_ice_report_114_bytes(raw, ctype)
+            if parsed:
+                dt_iso, tot_oi, tot_chg, cnt = parsed
+                return (dt_iso, tot_oi, tot_chg, cnt, "ice_report_114_http"), ""
+            errors.append(f"direct HTTP parsed 0 DX rows (bytes={len(raw)}, ctype={ctype})")
+    except Exception as exc:
+        errors.append(f"direct HTTP error: {exc}")
+
+    if context is not None:
+        page = None
+        try:
+            resp = context.request.get(
+                ICE_REPORT_114_URL,
+                headers={
+                    "Accept": "application/pdf,text/html,application/xhtml+xml,*/*;q=0.8",
+                    "Referer": "https://www.ice.com/marketdata/reports/114",
+                },
+                timeout=35000,
+            )
+            if resp.ok:
+                ctype = resp.headers.get("content-type", "")
+                raw = resp.body()
+                parsed = parse_ice_report_114_bytes(raw, ctype)
+                if parsed:
+                    dt_iso, tot_oi, tot_chg, cnt = parsed
+                    return (dt_iso, tot_oi, tot_chg, cnt, "ice_report_114_pw_req"), ""
+                errors.append(f"pw request parsed 0 DX rows (bytes={len(raw)}, ctype={ctype})")
+            else:
+                errors.append(f"pw request HTTP {resp.status}")
+
+            page = context.new_page()
+            captured_pdf: List[Tuple[bytes, str]] = []
+
+            def on_resp(r: Any) -> None:
+                try:
+                    u = r.url.lower()
+                    ct = (r.headers.get("content-type") or "").lower()
+                    if ("report/114" in u or "pdf" in ct) and r.status == 200:
+                        body = r.body()
+                        if body and len(body) > 1000:
+                            captured_pdf.append((body, ct))
+                except Exception:
+                    pass
+
+            page.on("response", on_resp)
+            page.goto("https://www.ice.com/marketdata/reports/114", wait_until="domcontentloaded", timeout=30000)
+            page.wait_for_timeout(3000)
+            for sel in ("#onetrust-accept-btn-handler", "button:has-text('Accept All')"):
+                try:
+                    loc = page.locator(sel).first
+                    if loc.is_visible(timeout=1000):
+                        loc.click(timeout=1500)
+                        page.wait_for_timeout(1000)
+                        break
+                except Exception:
+                    pass
+
+            resp2 = context.request.get(ICE_REPORT_114_URL, timeout=35000)
+            if resp2.ok:
+                parsed2 = parse_ice_report_114_bytes(resp2.body(), resp2.headers.get("content-type", ""))
+                if parsed2:
+                    dt_iso, tot_oi, tot_chg, cnt = parsed2
+                    return (dt_iso, tot_oi, tot_chg, cnt, "ice_report_114_pw_cookie"), ""
+
+            for body, ct in captured_pdf:
+                parsed3 = parse_ice_report_114_bytes(body, ct)
+                if parsed3:
+                    dt_iso, tot_oi, tot_chg, cnt = parsed3
+                    return (dt_iso, tot_oi, tot_chg, cnt, "ice_report_114_pw_capture"), ""
+        except Exception as exc:
+            errors.append(f"pw report/114 error: {exc}")
+        finally:
+            if page is not None:
+                try:
+                    page.close()
+                except Exception:
+                    pass
+
+    return None, "; ".join(errors)
 
 
 def _try_ice_official_page(context: Any) -> Tuple[Optional[Tuple[Optional[str], int, int, int, str]], str]:
@@ -878,13 +1237,15 @@ def _try_barchart_dx_pages(context: Any) -> Tuple[Optional[Tuple[Optional[str], 
     return None, "; ".join(errors)
 
 
-def fetch_ice_dxy_playwright(fallback_trade_date: str) -> Tuple[Optional[Tuple[str, int, int]], Dict[str, Any]]:
+def fetch_ice_dxy_playwright(
+    fallback_trade_date: str,
+) -> Tuple[Optional[Tuple[str, int, int, Optional[int]]], Dict[str, Any]]:
     """
-    Fetches ICE Futures U.S. Dollar Index (DX) Volume & Open Interest with automatic fallback:
-      1) ICE Official Data Page (`ice.com/products/194/US-Dollar-Index-Futures/data`)
-      2) Barchart ICE/US All-Contracts Table (`barchart.com/futures/quotes/DX*0/futures-prices`)
-      3) Barchart ICE/US Front-Month Overview (`barchart.com/futures/quotes/DX*0`)
-    Returns ((trade_date_iso, total_volume, total_oi) or None, stats_dict).
+    Fetches ICE Futures U.S. Dollar Index (DX) Open Interest, official OI Change & Daily Volume:
+      1) ICE Report 114 (`https://www.ice.com/report/114`) — Authoritative `Totals for DX` OI & OI Change
+      2) ICE Official Data Page (`ice.com/products/194/US-Dollar-Index-Futures/data`) — Volume enrichment / fallback
+      3) Barchart ICE/US All-Contracts Table (`barchart.com/futures/quotes/DX*0/futures-prices`) — Volume enrichment / fallback
+    Returns ((trade_date_iso, total_volume, total_oi, official_oi_change_or_None) or None, stats_dict).
     """
     stats: Dict[str, Any] = {
         "ok": False,
@@ -892,67 +1253,100 @@ def fetch_ice_dxy_playwright(fallback_trade_date: str) -> Tuple[Optional[Tuple[s
         "date": "",
         "volume": 0,
         "oi": 0,
+        "oi_change": None,
         "contracts": 0,
         "attempts": [],
         "error": "",
     }
+
+    report114_hit: Optional[Tuple[Optional[str], int, int, int, str]] = None
+    vol_fallback_hit: Optional[Tuple[Optional[str], int, int, int, str]] = None
+    attempt_errors: List[str] = []
+
+    has_playwright = True
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
-        stats["error"] = "playwright not installed (install playwright + chromium for ICE DXY)"
-        print(f"  [ice-skip] {stats['error']}", file=sys.stderr)
-        return None, stats
+        has_playwright = False
 
-    hit: Optional[Tuple[Optional[str], int, int, int, str]] = None
-    attempt_errors: List[str] = []
+    if not has_playwright:
+        report114_hit, err0 = _try_ice_report_114(context=None)
+        stats["attempts"].append({"source": "ice_report_114_http", "ok": bool(report114_hit), "error": err0})
+        if err0:
+            attempt_errors.append(err0)
+        if not report114_hit:
+            stats["error"] = " | ".join(attempt_errors) or "playwright not installed and direct ICE Report 114 failed"
+            print(f"  [ice-skip] {stats['error']}", file=sys.stderr)
+            return None, stats
+    else:
+        try:
+            with sync_playwright() as p:
+                browser = p.chromium.launch(
+                    headless=True,
+                    args=[
+                        "--disable-blink-features=AutomationControlled",
+                        "--no-sandbox",
+                        "--disable-dev-shm-usage",
+                    ],
+                )
+                context = browser.new_context(
+                    user_agent=(
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                    ),
+                    viewport={"width": 1440, "height": 900},
+                    locale="en-US",
+                )
+                context.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
 
-    try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch(
-                headless=True,
-                args=[
-                    "--disable-blink-features=AutomationControlled",
-                    "--no-sandbox",
-                    "--disable-dev-shm-usage",
-                ],
-            )
-            context = browser.new_context(
-                user_agent=(
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-                ),
-                viewport={"width": 1440, "height": 900},
-                locale="en-US",
-            )
-            context.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
+                report114_hit, err114 = _try_ice_report_114(context)
+                stats["attempts"].append({"source": "ice_report_114", "ok": bool(report114_hit), "error": err114})
+                if err114:
+                    attempt_errors.append(err114)
 
-            # Tier 1: ICE Official
-            hit, err1 = _try_ice_official_page(context)
-            stats["attempts"].append({"source": "ice_official", "ok": bool(hit), "error": err1})
-            if err1:
-                attempt_errors.append(err1)
+                vol_fallback_hit, err1 = _try_ice_official_page(context)
+                stats["attempts"].append({"source": "ice_official", "ok": bool(vol_fallback_hit), "error": err1})
+                if err1 and not report114_hit:
+                    attempt_errors.append(err1)
 
-            # Tier 2 & 3: Barchart ICE/US Fallback
-            if not hit:
-                hit, err2 = _try_barchart_dx_pages(context)
-                stats["attempts"].append({"source": "barchart_ice_us", "ok": bool(hit), "error": err2})
-                if err2:
-                    attempt_errors.append(err2)
+                if not vol_fallback_hit:
+                    vol_fallback_hit, err2 = _try_barchart_dx_pages(context)
+                    stats["attempts"].append({"source": "barchart_ice_us", "ok": bool(vol_fallback_hit), "error": err2})
+                    if err2 and not report114_hit:
+                        attempt_errors.append(err2)
 
-            browser.close()
-    except Exception as exc:
-        err_msg = f"playwright launch/runtime error: {exc}"
-        attempt_errors.append(err_msg)
-        stats["error"] = " | ".join(attempt_errors)
-        print(f"  [ice-warn] {stats['error']}", file=sys.stderr)
-        return None, stats
+                browser.close()
+        except Exception as exc:
+            err_msg = f"playwright launch/runtime error: {exc}"
+            attempt_errors.append(err_msg)
+            if not report114_hit:
+                stats["error"] = " | ".join(attempt_errors)
+                print(f"  [ice-warn] {stats['error']}", file=sys.stderr)
+                return None, stats
 
-    if not hit:
+    dt_iso: Optional[str] = None
+    vol_total = 0
+    oi_total = 0
+    oi_chg_official: Optional[int] = None
+    row_cnt = 0
+    method = ""
+
+    if report114_hit:
+        dt_iso, oi_total, oi_chg_official, row_cnt, method = report114_hit
+        if vol_fallback_hit:
+            fb_dt, fb_vol, _fb_oi, _fb_cnt, fb_method = vol_fallback_hit
+            if fb_vol > 0:
+                vol_total = fb_vol
+                method = f"{method}+{fb_method}_vol"
+            if not dt_iso and fb_dt:
+                dt_iso = fb_dt
+    elif vol_fallback_hit:
+        dt_iso, vol_total, oi_total, row_cnt, method = vol_fallback_hit
+    else:
         stats["error"] = " | ".join(attempt_errors) or "All ICE DXY sources returned no valid OI rows"
         print(f"  [ice-warn] {stats['error']}", file=sys.stderr)
         return None, stats
 
-    dt_iso, vol_total, oi_total, row_cnt, method = hit
     used_fallback_date = False
     if not dt_iso:
         used_fallback_date = True
@@ -971,24 +1365,36 @@ def fetch_ice_dxy_playwright(fallback_trade_date: str) -> Tuple[Optional[Tuple[s
         "used_fallback_date": used_fallback_date,
         "volume": vol_total,
         "oi": oi_total,
+        "oi_change": oi_chg_official,
         "contracts": row_cnt,
         "error": "",
     })
-    print(f"  [ice-dxy] {method} -> date={dt_iso}, vol={vol_total:,}, oi={oi_total:,} ({row_cnt} expiries)")
-    return (dt_iso, vol_total, oi_total), stats
+    chg_lbl = f"{oi_chg_official:+,}" if oi_chg_official is not None else "computed"
+    print(f"  [ice-dxy] {method} -> date={dt_iso}, vol={vol_total:,}, oi={oi_total:,}, oi_chg={chg_lbl} ({row_cnt} expiries)")
+    return (dt_iso, vol_total, oi_total, oi_chg_official), stats
 
 
 # ---------------------------------------------------------------------------
 # History Merge, OI Change Recalculation & Latest Summary Builder
 # ---------------------------------------------------------------------------
+def _days_between_iso(d1: str, d2: str) -> int:
+    try:
+        return abs((datetime.date.fromisoformat(d2) - datetime.date.fromisoformat(d1)).days)
+    except Exception:
+        return 9999
+
+
 def merge_contract_history(
     existing_rows: List[List[Any]],
-    incoming_by_date: Dict[str, Tuple[int, int]],
+    incoming_by_date: Dict[str, Tuple[int, int, Optional[int]]],
 ) -> Tuple[List[List[Any]], int]:
     """
     Merge-safe upsert of [date_iso, volume, oi, oi_change] rows sorted chronologically.
-    Preserves historical Excel OI change values for untouched baseline dates while
-    recomputing exact daily OI delta for all newly added or updated dates.
+    - Uses exchange-published official `oi_change` directly whenever available (matches
+      CME Group & ICE Report 114 exactly, including clearing adjustments).
+    - Preserves historical Excel OI change values for untouched baseline dates.
+    - Guards fallback `oi - prev_oi` calculation against multi-week calendar gaps so
+      missing history can never create fake OI change spikes.
     Returns (merged_rows, changed_count).
     """
     by_date: Dict[str, List[Any]] = {}
@@ -996,30 +1402,56 @@ def merge_contract_history(
         if isinstance(r, list) and len(r) >= 4:
             dt_iso = str(r[0]).strip()
             if re.match(r"^\d{4}-\d{2}-\d{2}$", dt_iso):
-                by_date[dt_iso] = [dt_iso, int(r[1]), int(r[2]), int(r[3]), False]  # last flag = is_touched
+                by_date[dt_iso] = [dt_iso, int(r[1]), int(r[2]), int(r[3]), False, False]
 
     changed = 0
-    for dt_iso, (vol, oi) in incoming_by_date.items():
+    for dt_iso, item in incoming_by_date.items():
+        if len(item) == 3:
+            vol, oi, official_chg = item
+        else:
+            vol, oi = item[0], item[1]
+            official_chg = None
         if oi <= 0:
             continue
         prev = by_date.get(dt_iso)
-        if prev is None or prev[1] != vol or prev[2] != oi:
-            by_date[dt_iso] = [dt_iso, int(vol), int(oi), 0, True]
+        eff_vol = int(vol) if int(vol) > 0 else (int(prev[1]) if prev is not None else 0)
+        needs_update = (
+            prev is None
+            or prev[1] != eff_vol
+            or prev[2] != int(oi)
+            or (official_chg is not None and prev[3] != int(official_chg))
+        )
+        if needs_update:
+            by_date[dt_iso] = [
+                dt_iso,
+                eff_vol,
+                int(oi),
+                int(official_chg) if official_chg is not None else (int(prev[3]) if prev is not None else 0),
+                True,
+                official_chg is not None,
+            ]
             changed += 1
 
     sorted_dates = sorted(by_date.keys())
     out: List[List[Any]] = []
     prev_oi: Optional[int] = None
+    prev_dt: Optional[str] = None
     prev_touched = False
 
     for dt_iso in sorted_dates:
-        _d, vol, oi, orig_chg, is_touched = by_date[dt_iso]
-        if is_touched or prev_touched:
-            chg = (oi - prev_oi) if prev_oi is not None else 0
+        _d, vol, oi, orig_chg, is_touched, has_official = by_date[dt_iso]
+        if has_official:
+            chg = orig_chg
+        elif is_touched or prev_touched:
+            if prev_oi is not None and prev_dt is not None and _days_between_iso(prev_dt, dt_iso) <= MAX_FALLBACK_DELTA_GAP_DAYS:
+                chg = oi - prev_oi
+            else:
+                chg = 0
         else:
             chg = orig_chg
         out.append([dt_iso, vol, oi, chg])
         prev_oi = oi
+        prev_dt = dt_iso
         prev_touched = is_touched
 
     return out, changed
@@ -1039,10 +1471,9 @@ def build_latest_summary(
         if rows:
             last = rows[-1]
             dt_iso, vol, oi, chg = last[0], int(last[1]), int(last[2]), int(last[3])
-            prev_oi = int(rows[-2][2]) if len(rows) >= 2 else (oi - chg)
+            prev_oi = (oi - chg) if (oi - chg) > 0 else (int(rows[-2][2]) if len(rows) >= 2 else 0)
             chg_pct = round((chg / prev_oi) * 100.0, 2) if prev_oi > 0 else 0.0
-            oi_5d_base = int(rows[-6][2]) if len(rows) >= 6 else int(rows[0][2])
-            oi_5d_chg = int(oi - oi_5d_base)
+            oi_5d_chg = int(sum(int(r[3]) for r in rows[-5:]))
             spark = [int(r[2]) for r in rows[-11:]]
             latest_dates.append(dt_iso)
         else:
@@ -1334,34 +1765,44 @@ def main() -> int:
 
     # 1. Load existing histories from R2 via Worker (merge-safe baseline preservation)
     histories: Dict[str, List[List[Any]]] = {}
+    pre_modified_ids: set = set()
     for meta in CONTRACTS:
         cid = meta["id"]
         existing_obj = worker_download_json(api_base, sync_secret, cid)
-        histories[cid] = list(existing_obj.get("rows", [])) if isinstance(existing_obj, dict) else []
+        rows = list(existing_obj.get("rows", [])) if isinstance(existing_obj, dict) else []
+        # Clean continuous DXY history starting from DXY_MIN_DATE (drops legacy 2024 Excel gap rows)
+        if cid == "DXY" and DXY_MIN_DATE and rows:
+            cleaned = [r for r in rows if isinstance(r, list) and len(r) >= 4 and str(r[0]).strip() >= DXY_MIN_DATE]
+            if len(cleaned) != len(rows):
+                pruned = len(rows) - len(cleaned)
+                print(f"[OI Sync] Pruned {pruned} legacy pre-{DXY_MIN_DATE} DXY rows for clean continuous ICE history.")
+                rows = cleaned
+                pre_modified_ids.add("DXY")
+        histories[cid] = rows
     print(f"[OI Sync] Loaded existing R2 baseline: {sum(len(v) for v in histories.values()):,} total rows across {len(CONTRACTS)} contracts")
 
     # 2. Fetch CME Group updates (FTP)
-    incoming_by_cid: Dict[str, Dict[str, Tuple[int, int]]] = {}
+    incoming_by_cid: Dict[str, Dict[str, Tuple[int, int, Optional[int]]]] = {}
     cme_stats: Dict[str, Any] = {"skipped": True, "files_ok": 0, "latest_trade_date": ""}
     if not args.skip_cme:
         cme_updates, cme_stats = fetch_cme_updates(args.mode, args.days_back, args.start_date, args.end_date)
         for cid, dt_map in cme_updates.items():
             incoming_by_cid.setdefault(cid, {}).update(dt_map)
 
-    # 3. Fetch ICE DXY update (Isolated Playwright)
+    # 3. Fetch ICE DXY update (ICE Report 114 + Volume Enrichment / Fallback)
     ice_stats: Dict[str, Any] = {"skipped": True, "ok": False}
     if not args.skip_ice:
         ice_hit, ice_stats = fetch_ice_dxy_playwright(cme_stats.get("latest_trade_date", ""))
         if ice_hit:
-            dxy_dt, dxy_vol, dxy_oi = ice_hit
+            dxy_dt, dxy_vol, dxy_oi, dxy_chg = ice_hit
             # Guard against stamping yesterday's unchanged ICE data onto a newer fallback date during ICE holidays/delays
             dxy_existing = histories.get("DXY", [])
             is_stale_fallback_dup = (
                 bool(ice_stats.get("used_fallback_date"))
                 and bool(dxy_existing)
                 and dxy_dt > str(dxy_existing[-1][0])
-                and int(dxy_existing[-1][1]) == int(dxy_vol)
                 and int(dxy_existing[-1][2]) == int(dxy_oi)
+                and (dxy_chg is None or int(dxy_existing[-1][3]) == int(dxy_chg))
             )
             if is_stale_fallback_dup:
                 ice_stats["skipped_duplicate_fallback"] = True
@@ -1370,18 +1811,21 @@ def main() -> int:
                     f"matches prior row {dxy_existing[-1][0]}; skipping duplicate insert."
                 )
             else:
-                incoming_by_cid.setdefault("DXY", {})[dxy_dt] = (dxy_vol, dxy_oi)
+                incoming_by_cid.setdefault("DXY", {})[dxy_dt] = (dxy_vol, dxy_oi, dxy_chg)
 
     # 4. Merge histories & track modified contracts
     modified_ids: List[str] = []
     for meta in CONTRACTS:
         cid = meta["id"]
         inc = incoming_by_cid.get(cid)
-        if not inc:
-            continue
-        merged_rows, changed_cnt = merge_contract_history(histories[cid], inc)
-        if changed_cnt > 0:
-            histories[cid] = merged_rows
+        if inc:
+            merged_rows, changed_cnt = merge_contract_history(histories[cid], inc)
+            if changed_cnt > 0:
+                histories[cid] = merged_rows
+                modified_ids.append(cid)
+            elif cid in pre_modified_ids:
+                modified_ids.append(cid)
+        elif cid in pre_modified_ids:
             modified_ids.append(cid)
 
     latest_payload = build_latest_summary(histories, now_iso, f"auto_sync_{args.mode}")
