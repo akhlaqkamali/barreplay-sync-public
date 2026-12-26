@@ -902,6 +902,33 @@ def _xl_sheet_ref(sheet_name: str, cell_ref: str) -> str:
     return f"'{safe}'!{cell_ref}"
 
 
+def _iso_to_excel_date(dt_iso: Any) -> Any:
+    s = str(dt_iso or "").strip()
+    if re.match(r"^\d{4}-\d{2}-\d{2}$", s):
+        try:
+            return datetime.date.fromisoformat(s)
+        except ValueError:
+            pass
+    return s
+
+
+def _fmt_dd_mmm_yyyy(dt_iso: Any) -> str:
+    s = str(dt_iso or "").strip()
+    if re.match(r"^\d{4}-\d{2}-\d{2}$", s):
+        try:
+            return datetime.date.fromisoformat(s).strftime("%d-%b-%Y")
+        except ValueError:
+            pass
+    return s or "-"
+
+
+def _col_letter_to_num(col: str) -> int:
+    n = 0
+    for ch in col.upper():
+        n = n * 26 + (ord(ch) - ord("A") + 1)
+    return n
+
+
 def build_cot_master_excel_bytes(
     latest_payload: Dict[str, Any],
     histories: Dict[str, List[List[Any]]],
@@ -917,8 +944,8 @@ def build_cot_master_excel_bytes(
 
     fill_title = PatternFill("solid", fgColor="0F172A")
     fill_cat = PatternFill("solid", fgColor="1E293B")
-    fill_hdr1 = PatternFill("solid", fgColor="1E3A8A")
-    fill_hdr2 = PatternFill("solid", fgColor="334155")
+    fill_date_hdr = PatternFill("solid", fgColor="1E293B")
+    fill_yellow_data = PatternFill("solid", fgColor="FEF08A")  # Soft highlighter yellow (data cells only)
     fill_pos = PatternFill("solid", fgColor="DCFCE7")
     fill_neg = PatternFill("solid", fgColor="FEE2E2")
     fill_top = PatternFill("solid", fgColor="FEE2E2")
@@ -927,31 +954,45 @@ def build_cot_master_excel_bytes(
     fill_nbot = PatternFill("solid", fgColor="E0F2FE")
     fill_zebra = PatternFill("solid", fgColor="F8FAFC")
 
+    # 4-Color Sequential Category Heading Palette (Top Group Fill, Sub-Header Fill)
+    group_palette = [
+        (PatternFill("solid", fgColor="1E3A8A"), PatternFill("solid", fgColor="2B4C9E")),  # Deep Navy / Indigo
+        (PatternFill("solid", fgColor="0F766E"), PatternFill("solid", fgColor="148F84")),  # Deep Teal
+        (PatternFill("solid", fgColor="5B21B6"), PatternFill("solid", fgColor="6D28D9")),  # Royal Purple
+        (PatternFill("solid", fgColor="9A3412"), PatternFill("solid", fgColor="B45309")),  # Warm Amber-Brown
+    ]
+
     font_title = Font(name="Calibri", size=14, bold=True, color="FFFFFF")
     font_sub = Font(name="Calibri", size=10, color="CBD5E1")
     font_hdr = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
     font_cat = Font(name="Calibri", size=10, bold=True, color="F87171")
     font_bold = Font(name="Calibri", size=10, bold=True, color="0F172A")
     font_reg = Font(name="Calibri", size=10, color="1E293B")
+    font_black = Font(name="Calibri", size=10, bold=False, color="000000")
+    font_black_bold = Font(name="Calibri", size=10, bold=True, color="000000")
     font_pos = Font(name="Calibri", size=10, bold=True, color="166534")
     font_neg = Font(name="Calibri", size=10, bold=True, color="991B1B")
     font_warn = Font(name="Calibri", size=10, bold=True, color="9A3412")
     font_info = Font(name="Calibri", size=10, bold=True, color="075985")
 
     thin = Side(style="thin", color="CBD5E1")
+    thin_hdr = Side(style="thin", color="94A3B8")
     border_cell = Border(left=thin, right=thin, top=thin, bottom=thin)
+    border_hdr = Border(left=thin_hdr, right=thin_hdr, top=thin_hdr, bottom=thin_hdr)
+
+    total_main_cols = 22  # A..V
 
     # Banner rows 1-2
-    ws_main.merge_cells("A1:S1")
+    ws_main.merge_cells("A1:V1")
     ws_main["A1"] = "BarReplay — Commitment of Traders (COT) Legacy Futures-Only Master Dashboard"
     ws_main["A1"].font = font_title
     ws_main["A1"].fill = fill_title
     ws_main["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
     ws_main.row_dimensions[1].height = 28
 
-    ws_main.merge_cells("A2:S2")
+    ws_main.merge_cells("A2:V2")
     ws_main["A2"] = (
-        f"Report Date (As of Tuesday): {latest_payload.get('report_date') or '-'}   |   "
+        f"Report Date (As of Tuesday): {_fmt_dd_mmm_yyyy(latest_payload.get('report_date'))}   |   "
         f"Instruments: {len(INSTRUMENTS)} (34 Classic + BTC/ETH/SOL)   |   Auto-Synced UTC: {latest_payload.get('updated_at')}"
     )
     ws_main["A2"].font = font_sub
@@ -959,112 +1000,136 @@ def build_cot_master_excel_bytes(
     ws_main["A2"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
     ws_main.row_dimensions[2].height = 20
 
-    # Group Headers Row 4 & Subheaders Row 5 (exact COT.xlsm Main columns + Date + Net Pos)
-    group_spans = [
-        ("A4:B4", "Instrument"),
-        ("C4:G4", "Weekly Net Change & Split"),
-        ("H4:I4", "Direction"),
-        ("J4:K4", "COT RSI"),
-        ("L4:M4", "COT Index (52W)"),
-        ("N4:O4", "Wilco Index (3Y)"),
-        ("P4:Q4", "Wilco Index (5Y)"),
-        ("R4:S4", "Net Chg 52W RSI & Net NC"),
+    # Group Headers Row 4 & Subheaders Row 5 (4 Core Yellow Columns sit directly after Report Date in C:F)
+    main_groups = [
+        ("A", "B", "Instrument"),
+        ("C", "F", "Non-Comm Key Data"),
+        ("G", "K", "Weekly Net Change & Split"),
+        ("L", "M", "Direction"),
+        ("N", "O", "COT RSI"),
+        ("P", "Q", "COT Index (52W)"),
+        ("R", "S", "Wilco Index (3Y)"),
+        ("T", "U", "Wilco Index (5Y)"),
+        ("V", "V", "Net Chg 52W RSI"),
     ]
-    for rng, lbl in group_spans:
-        ws_main.merge_cells(rng)
-        c = ws_main[rng.split(":")[0]]
-        c.value = lbl
-        c.font = font_hdr
-        c.fill = fill_hdr1
-        c.alignment = Alignment(horizontal="center", vertical="center")
-    ws_main.row_dimensions[4].height = 22
+    main_col_sub_fills: Dict[int, PatternFill] = {}
+    for g_idx, (c_start, c_end, lbl) in enumerate(main_groups):
+        top_fill, sub_fill = group_palette[g_idx % len(group_palette)]
+        s_num = _col_letter_to_num(c_start)
+        e_num = _col_letter_to_num(c_end)
+        if e_num > s_num:
+            ws_main.merge_cells(start_row=4, start_column=s_num, end_row=4, end_column=e_num)
+        for ci in range(s_num, e_num + 1):
+            c4 = ws_main.cell(row=4, column=ci)
+            c4.fill = top_fill
+            c4.border = border_hdr
+            main_col_sub_fills[ci] = sub_fill
+        top_c = ws_main.cell(row=4, column=s_num, value=lbl)
+        top_c.font = font_hdr
+        top_c.alignment = Alignment(horizontal="center", vertical="center")
+    ws_main.row_dimensions[4].height = 23
 
     sub_headers = [
         "Instrument", "Report Date",
+        "N-Com Long", "N-Com Short", "Net N-Com", "Spread Chg",
         "N-Comm Chg", "N-C Long %", "N-C Short %", "Comm Chg", "Small Chg",
         "Bias", "Dir %",
         "52 Weeks", "26 Weeks",
         "N-Comm", "Comm",
         "N-Comm 3Y", "Comm 3Y",
         "N-Comm 5Y", "Comm 5Y",
-        "NC Chg RSI", "Net N-Comm",
+        "NC Chg RSI",
     ]
-    widths = [24, 12, 13, 11, 11, 13, 12, 16, 10, 13, 13, 13, 13, 13, 13, 13, 13, 13, 14]
+    widths = [24, 14, 13, 13, 13, 13, 13, 11, 11, 13, 12, 16, 10, 13, 13, 13, 13, 13, 13, 13, 13, 13]
     for ci, (h, w) in enumerate(zip(sub_headers, widths), start=1):
         cell = ws_main.cell(row=5, column=ci, value=h)
         cell.font = font_hdr
-        cell.fill = fill_hdr2
+        cell.fill = main_col_sub_fills.get(ci, fill_date_hdr)
         cell.alignment = Alignment(horizontal="center", vertical="center")
-        cell.border = border_cell
+        cell.border = border_hdr
         ws_main.column_dimensions[get_column_letter(ci)].width = w
-    ws_main.row_dimensions[5].height = 21
+    ws_main.row_dimensions[5].height = 22
 
-    # 1. First create all 37 individual instrument tabs so formulas resolve cleanly
+    # 1. Create all 37 individual instrument tabs with 4-color sequential headings & yellow highlight on C, D, J, AG data
+    inst_yellow_cols = {3, 4, 10, 33}  # C (Long), D (Short), J (Net N-Com), AG (Spread Chg)
+    inst_groups = [
+        ("B", "B", "O-Interest"),
+        ("C", "E", "Non Commercial"),
+        ("F", "G", "Commercial"),
+        ("H", "I", "Small Traders"),
+        ("J", "R", "Net Positions & COT RSI"),
+        ("S", "T", "COT Index (52W)"),
+        ("U", "V", "Wilco Index (3Y)"),
+        ("W", "Y", "Non-Comm Change"),
+        ("Z", "AB", "Commercial Change"),
+        ("AC", "AE", "Small Traders Change"),
+        ("AF", "AH", "OI / Spread / Bias"),
+        ("AI", "AJ", "Non-Commercials"),
+        ("AK", "AL", "Commercials"),
+        ("AM", "AN", "Small Traders"),
+        ("AO", "AP", "Wilco Index (5Y)"),
+    ]
+    inst_col_sub_fills: Dict[int, PatternFill] = {1: fill_date_hdr}
+    for g_idx, (c_start, c_end, _lbl) in enumerate(inst_groups):
+        _tf, sf = group_palette[g_idx % len(group_palette)]
+        for ci in range(_col_letter_to_num(c_start), _col_letter_to_num(c_end) + 1):
+            inst_col_sub_fills[ci] = sf
+
+    col_hdrs = [
+        "Date", "Open Interest",
+        "Long", "Short", "Spread",
+        "Long", "Short",
+        "Long", "Short",
+        "Net N-Com", "Net NC Wilco", "Net Com", "Net Com Wilco", "Difference",
+        "COT RSI 52W", "COT RSI 26W", "Net Small", "Small % OI",
+        "COT Idx NC", "COT Idx Com",
+        "Wilco 3Y NC", "Wilco 3Y Com",
+        "NC Long Chg", "NC Short Chg", "Net NC Chg",
+        "Com Long Chg", "Com Short Chg", "Net Com Chg",
+        "Sm Long Chg", "Sm Short Chg", "Net Sm Chg",
+        "OI Change", "Spread Chg", "Possible Bias",
+        "NC Chg 52W RSI", "NC RSI Chg",
+        "Com Chg 52W RSI", "Com RSI Chg",
+        "Sm Chg 52W RSI", "Sm RSI Chg",
+        "Wilco 5Y NC", "Wilco 5Y Com",
+    ]
+
     for meta in INSTRUMENTS:
         iid = meta["id"]
         sh_name = meta["sheet"][:31]
         ws = wb.create_sheet(title=sh_name)
         ws.views.sheetView[0].showGridLines = True
 
-        # Row 1: CFTC Code in A1 + Group Headers (matching COT.xlsm A1:AN1)
+        # Row 1: CFTC Code in A1 + Sequential Color-Coded Group Headers (B1:AP1)
         ws["A1"] = meta["cftc_code"]
         ws["A1"].font = Font(name="Calibri", size=10, bold=True, color="F87171")
         ws["A1"].fill = fill_title
-        ws["A1"].alignment = Alignment(horizontal="center")
+        ws["A1"].alignment = Alignment(horizontal="center", vertical="center")
+        ws["A1"].border = border_hdr
 
-        inst_groups = [
-            ("B1:B1", "O-Interest"),
-            ("C1:E1", "Non Commercial"),
-            ("F1:G1", "Commercial"),
-            ("H1:I1", "Small Traders"),
-            ("J1:R1", "Net Positions & COT RSI"),
-            ("S1:T1", "COT Index (52W)"),
-            ("U1:V1", "Wilco Index (3Y)"),
-            ("W1:Y1", "Non-Comm Change"),
-            ("Z1:AB1", "Commercial Change"),
-            ("AC1:AE1", "Small Traders Change"),
-            ("AF1:AH1", "OI / Spread / Bias"),
-            ("AI1:AJ1", "Non-Commercials"),
-            ("AK1:AL1", "Commercials"),
-            ("AM1:AN1", "Small Traders"),
-            ("AO1:AP1", "Wilco Index (5Y)"),
-        ]
-        for rng, lbl in inst_groups:
-            if ":" in rng and rng.split(":")[0] != rng.split(":")[1]:
-                ws.merge_cells(rng)
-            c = ws[rng.split(":")[0]]
-            c.value = lbl
-            c.font = font_hdr
-            c.fill = fill_hdr1
-            c.alignment = Alignment(horizontal="center", vertical="center")
-        ws.row_dimensions[1].height = 21
+        for g_idx, (c_start, c_end, lbl) in enumerate(inst_groups):
+            top_fill, _sf = group_palette[g_idx % len(group_palette)]
+            s_num = _col_letter_to_num(c_start)
+            e_num = _col_letter_to_num(c_end)
+            if e_num > s_num:
+                ws.merge_cells(start_row=1, start_column=s_num, end_row=1, end_column=e_num)
+            for ci in range(s_num, e_num + 1):
+                c1 = ws.cell(row=1, column=ci)
+                c1.fill = top_fill
+                c1.border = border_hdr
+            top_c = ws.cell(row=1, column=s_num, value=lbl)
+            top_c.font = font_hdr
+            top_c.alignment = Alignment(horizontal="center", vertical="center")
+        ws.row_dimensions[1].height = 22
 
-        # Row 2: Column Subheaders A2:AP2 (exact COT.xlsm column map + AO:AP for 5Y Wilco)
-        col_hdrs = [
-            "Date", "Open Interest",
-            "Long", "Short", "Spread",
-            "Long", "Short",
-            "Long", "Short",
-            "Net N-Com", "Net NC Wilco", "Net Com", "Net Com Wilco", "Difference",
-            "COT RSI 52W", "COT RSI 26W", "Net Small", "Small % OI",
-            "COT Idx NC", "COT Idx Com",
-            "Wilco 3Y NC", "Wilco 3Y Com",
-            "NC Long Chg", "NC Short Chg", "Net NC Chg",
-            "Com Long Chg", "Com Short Chg", "Net Com Chg",
-            "Sm Long Chg", "Sm Short Chg", "Net Sm Chg",
-            "OI Change", "Spread Chg", "Possible Bias",
-            "NC Chg 52W RSI", "NC RSI Chg",
-            "Com Chg 52W RSI", "Com RSI Chg",
-            "Sm Chg 52W RSI", "Sm RSI Chg",
-            "Wilco 5Y NC", "Wilco 5Y Com",
-        ]
+        # Row 2: Column Subheaders A2:AP2 colored to match their parent category heading
         for ci, h_txt in enumerate(col_hdrs, start=1):
             hc = ws.cell(row=2, column=ci, value=h_txt)
             hc.font = font_hdr
-            hc.fill = fill_hdr2
+            hc.fill = inst_col_sub_fills.get(ci, fill_date_hdr)
             hc.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-            hc.border = border_cell
-            ws.column_dimensions[get_column_letter(ci)].width = 12 if ci > 1 else 13
+            hc.border = border_hdr
+            ws.column_dimensions[get_column_letter(ci)].width = 14 if ci == 1 else 12.5
         ws.row_dimensions[2].height = 24
 
         # Write rows descending (newest week on Row 3, exact COT.xlsm convention!)
@@ -1074,7 +1139,10 @@ def build_cot_master_excel_bytes(
 
         for offset, r in enumerate(rows_desc):
             rn = 3 + offset
-            ws.cell(row=rn, column=1, value=r[0])
+            dt_cell = ws.cell(row=rn, column=1, value=_iso_to_excel_date(r[0]))
+            dt_cell.number_format = "dd-mmm-yyyy"
+            dt_cell.alignment = Alignment(horizontal="center", vertical="center")
+
             for c_idx in range(1, 9):
                 c_cell = ws.cell(row=rn, column=c_idx + 1, value=int(r[c_idx]))
                 c_cell.number_format = "#,##0"
@@ -1129,6 +1197,13 @@ def build_cot_master_excel_bytes(
             ws.cell(row=rn, column=41, value=f"=IFERROR((K{rn}-MIN(K{rn}:K{e260}))/(MAX(K{rn}:K{e260})-MIN(K{rn}:K{e260})),0.5)").number_format = "0.0%"
             ws.cell(row=rn, column=42, value=f"=IFERROR((M{rn}-MIN(M{rn}:M{e260}))/(MAX(M{rn}:M{e260})-MIN(M{rn}:M{e260})),0.5)").number_format = "0.0%"
 
+            # Soft Highlighter Yellow (#FEF08A) + Black Text ONLY on Data Cells in C, D, J, AG
+            for y_col in inst_yellow_cols:
+                yc = ws.cell(row=rn, column=y_col)
+                yc.fill = fill_yellow_data
+                yc.font = font_black_bold if y_col == 10 else font_black
+                yc.border = border_cell
+
         ws.freeze_panes = "B3"
 
     # 2. Populate Main dashboard with live cross-sheet formulas grouped by category
@@ -1169,7 +1244,7 @@ def build_cot_master_excel_bytes(
         grp = by_cat.get(cat, [])
         if not grp:
             continue
-        ws_main.merge_cells(start_row=r_idx, start_column=1, end_row=r_idx, end_column=19)
+        ws_main.merge_cells(start_row=r_idx, start_column=1, end_row=r_idx, end_column=total_main_cols)
         cat_c = ws_main.cell(row=r_idx, column=1, value=cat_labels.get(cat, cat))
         cat_c.font = font_cat
         cat_c.fill = fill_cat
@@ -1193,25 +1268,28 @@ def build_cot_master_excel_bytes(
 
             short_lbl = item["short"]
             row_defs = [
-                (item["name"], "@", "left"),
-                (f"={ref('A3')}" if has_rows else "-", "@", "center"),
-                (f"={ref('Y3')}" if has_rows else 0, "+#,##0;-#,##0;0", "right"),
-                (f"=IFERROR({ref('C3')}/({ref('C3')}+{ref('D3')}),0.5)" if has_rows else 0.5, "0.0%", "right"),
-                (f"=IFERROR({ref('D3')}/({ref('C3')}+{ref('D3')}),0.5)" if has_rows else 0.5, "0.0%", "right"),
-                (f"={ref('AB3')}" if has_rows else 0, "+#,##0;-#,##0;0", "right"),
-                (f"={ref('AE3')}" if has_rows else 0, "+#,##0;-#,##0;0", "right"),
-                (f"={ref('AH3')}" if has_rows else "-", "@", "center"),
-                (f"=IFERROR(({ref('AG3')}/{ref('AF3')})*100,0)" if has_rows else 0, "0.0", "right"),
-                (_sig_formula("O3", short_lbl) if has_rows else "-", "@", "center"),
-                (_sig_formula("P3", short_lbl) if has_rows else "-", "@", "center"),
-                (_sig_formula("S3", short_lbl) if has_rows else "-", "@", "center"),
-                (_sig_formula("T3", short_lbl) if has_rows else "-", "@", "center"),
-                (_sig_formula("U3", short_lbl) if has_rows else "-", "@", "center"),
-                (_sig_formula("V3", short_lbl) if has_rows else "-", "@", "center"),
-                (_sig_formula("AO3", short_lbl) if has_rows else "-", "@", "center"),
-                (_sig_formula("AP3", short_lbl) if has_rows else "-", "@", "center"),
-                (_sig_formula("AI3", short_lbl) if has_rows else "-", "@", "center"),
-                (f"={ref('J3')}" if has_rows else 0, "+#,##0;-#,##0;0", "right"),
+                (item["name"], "@", "left"),                                                         # 1  A
+                (f"={ref('A3')}" if has_rows else "-", "dd-mmm-yyyy", "center"),                     # 2  B
+                (f"={ref('C3')}" if has_rows else 0, "#,##0", "right"),                              # 3  C (Yellow)
+                (f"={ref('D3')}" if has_rows else 0, "#,##0", "right"),                              # 4  D (Yellow)
+                (f"={ref('J3')}" if has_rows else 0, "+#,##0;-#,##0;0", "right"),                    # 5  E (Yellow)
+                (f"={ref('AG3')}" if has_rows else 0, "+#,##0;-#,##0;0", "right"),                   # 6  F (Yellow)
+                (f"={ref('Y3')}" if has_rows else 0, "+#,##0;-#,##0;0", "right"),                    # 7  G
+                (f"=IFERROR({ref('C3')}/({ref('C3')}+{ref('D3')}),0.5)" if has_rows else 0.5, "0.0%", "right"),  # 8  H
+                (f"=IFERROR({ref('D3')}/({ref('C3')}+{ref('D3')}),0.5)" if has_rows else 0.5, "0.0%", "right"),  # 9  I
+                (f"={ref('AB3')}" if has_rows else 0, "+#,##0;-#,##0;0", "right"),                   # 10 J
+                (f"={ref('AE3')}" if has_rows else 0, "+#,##0;-#,##0;0", "right"),                   # 11 K
+                (f"={ref('AH3')}" if has_rows else "-", "@", "center"),                              # 12 L
+                (f"=IFERROR(({ref('AG3')}/{ref('AF3')})*100,0)" if has_rows else 0, "0.0", "right"), # 13 M
+                (_sig_formula("O3", short_lbl) if has_rows else "-", "@", "center"),                 # 14 N
+                (_sig_formula("P3", short_lbl) if has_rows else "-", "@", "center"),                 # 15 O
+                (_sig_formula("S3", short_lbl) if has_rows else "-", "@", "center"),                 # 16 P
+                (_sig_formula("T3", short_lbl) if has_rows else "-", "@", "center"),                 # 17 Q
+                (_sig_formula("U3", short_lbl) if has_rows else "-", "@", "center"),                 # 18 R
+                (_sig_formula("V3", short_lbl) if has_rows else "-", "@", "center"),                 # 19 S
+                (_sig_formula("AO3", short_lbl) if has_rows else "-", "@", "center"),                # 20 T
+                (_sig_formula("AP3", short_lbl) if has_rows else "-", "@", "center"),                # 21 U
+                (_sig_formula("AI3", short_lbl) if has_rows else "-", "@", "center"),                # 22 V
             ]
 
             for ci, (val, num_fmt, align_h) in enumerate(row_defs, start=1):
@@ -1223,36 +1301,40 @@ def build_cot_master_excel_bytes(
                     cell.fill = fill_zebra
                 if ci == 1:
                     cell.font = font_bold
-                elif ci in (3, 6, 7, 19) and has_rows:
-                    key_map = {3: "net_nc_change", 6: "net_comm_change", 7: "net_small_change", 19: "net_nc"}
+                elif ci in (3, 4, 5, 6):
+                    # Soft Highlighter Yellow (#FEF08A) + crisp Black text on the 4 core data columns
+                    cell.fill = fill_yellow_data
+                    cell.font = font_black_bold if ci == 5 else font_black
+                elif ci in (7, 10, 11) and has_rows:
+                    key_map = {7: "net_nc_change", 10: "net_comm_change", 11: "net_small_change"}
                     nv = int(item.get(key_map[ci]) or 0)
                     if nv > 0:
                         cell.font = font_pos
-                        if ci in (3, 19):
+                        if ci == 7:
                             cell.fill = fill_pos
                     elif nv < 0:
                         cell.font = font_neg
-                        if ci in (3, 19):
+                        if ci == 7:
                             cell.fill = fill_neg
                     else:
                         cell.font = font_reg
-                elif ci == 10:
-                    _style_signal_cell(cell, item.get("cot_rsi_52w_sig", "Neutral"))
-                elif ci == 11:
-                    _style_signal_cell(cell, item.get("cot_rsi_26w_sig", "Neutral"))
-                elif ci == 12:
-                    _style_signal_cell(cell, item.get("cot_index_nc_sig", "Neutral"))
-                elif ci == 13:
-                    _style_signal_cell(cell, item.get("cot_index_comm_sig", "Neutral"))
                 elif ci == 14:
-                    _style_signal_cell(cell, item.get("wilco_3y_nc_sig", "Neutral"))
+                    _style_signal_cell(cell, item.get("cot_rsi_52w_sig", "Neutral"))
                 elif ci == 15:
-                    _style_signal_cell(cell, item.get("wilco_3y_comm_sig", "Neutral"))
+                    _style_signal_cell(cell, item.get("cot_rsi_26w_sig", "Neutral"))
                 elif ci == 16:
-                    _style_signal_cell(cell, item.get("wilco_5y_nc_sig", "Neutral"))
+                    _style_signal_cell(cell, item.get("cot_index_nc_sig", "Neutral"))
                 elif ci == 17:
-                    _style_signal_cell(cell, _signal_zone(item.get("wilco_5y_comm")))
+                    _style_signal_cell(cell, item.get("cot_index_comm_sig", "Neutral"))
                 elif ci == 18:
+                    _style_signal_cell(cell, item.get("wilco_3y_nc_sig", "Neutral"))
+                elif ci == 19:
+                    _style_signal_cell(cell, item.get("wilco_3y_comm_sig", "Neutral"))
+                elif ci == 20:
+                    _style_signal_cell(cell, item.get("wilco_5y_nc_sig", "Neutral"))
+                elif ci == 21:
+                    _style_signal_cell(cell, _signal_zone(item.get("wilco_5y_comm")))
+                elif ci == 22:
                     _style_signal_cell(cell, item.get("nc_chg_rsi_52w_sig", "Neutral"))
                 else:
                     cell.font = font_reg
