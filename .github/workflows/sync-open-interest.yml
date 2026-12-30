@@ -2,8 +2,10 @@ name: Sync BarReplay Open Interest (CME FTP + ICE DXY -> R2)
 
 on:
   schedule:
-    # Final CME + ICE DXY Open Interest (Mon-Fri 15:45 UTC / 10:45-11:45 AM NY)
+    # Early CME + ICE DXY Open Interest (Mon-Fri 15:45 UTC / 10:45-11:45 AM NY)
     - cron: '45 15 * * 1-5'
+    # Confirmed Final CME + ICE DXY Open Interest (Mon-Fri 18:15 UTC / 1:15-2:15 PM NY)
+    - cron: '15 18 * * 1-5'
     # End-of-Day Preliminary Refresh (Mon-Fri 22:45 UTC, offset from R2 22:15 & News 22:30)
     - cron: '45 22 * * 1-5'
   workflow_dispatch:
@@ -46,6 +48,14 @@ on:
           - '1'
       skip_excel:
         description: 'Skip rebuilding Open_Interest_Master.xlsx? (0 = Rebuild .xlsx, 1 = JSON only)'
+        required: false
+        default: '0'
+        type: choice
+        options:
+          - '0'
+          - '1'
+      force_excel:
+        description: 'Force rebuild Open_Interest_Master.xlsx even if 0 contracts changed? (0 = No, 1 = Force)'
         required: false
         default: '0'
         type: choice
@@ -101,4 +111,5 @@ jobs:
           OI_SKIP_ICE: ${{ github.event.inputs.skip_ice || '0' }}
           OI_SKIP_CME: ${{ github.event.inputs.skip_cme || '0' }}
           OI_SKIP_EXCEL: ${{ github.event.inputs.skip_excel || '0' }}
+          OI_FORCE_EXCEL: ${{ github.event.inputs.force_excel || '0' }}
         run: python -u scripts/sync_open_interest.py
