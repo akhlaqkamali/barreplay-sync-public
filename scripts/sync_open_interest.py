@@ -352,8 +352,8 @@ def parse_cme_daily_volume_xlsx(
             if not cols:
                 continue
 
-            # Rows 1-6: detect Trade Date & accumulate multi-row CME column headers dynamically
-            if r_num <= 6:
+            # Rows 1-10: detect Trade Date & accumulate multi-row CME column headers dynamically
+            if r_num <= 10:
                 for val in cols.values():
                     if "trade date" in val.lower():
                         parsed_dt = _parse_trade_date_str(val)
@@ -519,28 +519,7 @@ def fetch_cme_updates(
 
     client = CmeFtpClient(timeout=30)
     try:
-        # 1. Always fetch rolling `daily_volume.xlsx` first (latest published day)
-        latest_bytes, latest_status = client.download_file("daily_volume.xlsx")
-        stats["files_checked"] += 1
-        if latest_status == "ok" and latest_bytes:
-            try:
-                t_date, parsed = parse_cme_daily_volume_xlsx(latest_bytes)
-                if t_date and parsed:
-                    stats["files_ok"] += 1
-                    stats["latest_trade_date"] = max(stats["latest_trade_date"], t_date)
-                    for cid, pair in parsed.items():
-                        updates.setdefault(cid, {})[t_date] = pair
-                    print(f"  [cme-ftp] daily_volume.xlsx -> trade_date={t_date}, contracts={len(parsed)}")
-            except Exception as exc:
-                stats["files_failed"] += 1
-                stats["errors"].append(f"daily_volume.xlsx parse: {exc}")
-                print(f"  [cme-warn] Failed parsing daily_volume.xlsx: {exc}", file=sys.stderr)
-        elif latest_status != "missing":
-            stats["files_failed"] += 1
-            stats["errors"].append(f"daily_volume.xlsx: {latest_status}")
-            print(f"  [cme-warn] daily_volume.xlsx -> {latest_status}", file=sys.stderr)
-
-        # 2. Fetch dated archives `daily_volume_YYYYMMDD.xlsx` for target weekdays
+        # 1. Fetch dated archives `daily_volume_YYYYMMDD.xlsx` for target weekdays first
         for d in weekdays:
             fname = f"daily_volume_{d.strftime('%Y%m%d')}.xlsx"
             stats["files_checked"] += 1
@@ -560,10 +539,34 @@ def fetch_cme_updates(
                     stats["latest_trade_date"] = max(stats["latest_trade_date"], t_date)
                     for cid, pair in parsed.items():
                         updates.setdefault(cid, {})[t_date] = pair
+                    off_chg_cnt = sum(1 for v in parsed.values() if v[2] is not None)
+                    print(f"  [cme-ftp] {fname} -> trade_date={t_date}, contracts={len(parsed)}, official_chg={off_chg_cnt}")
             except Exception as exc:
                 stats["files_failed"] += 1
                 stats["errors"].append(f"{fname} parse: {exc}")
                 print(f"  [cme-warn] Failed parsing {fname}: {exc}", file=sys.stderr)
+
+        # 2. Fetch rolling `daily_volume.xlsx` LAST so the freshest official Final release always wins
+        latest_bytes, latest_status = client.download_file("daily_volume.xlsx")
+        stats["files_checked"] += 1
+        if latest_status == "ok" and latest_bytes:
+            try:
+                t_date, parsed = parse_cme_daily_volume_xlsx(latest_bytes)
+                if t_date and parsed:
+                    stats["files_ok"] += 1
+                    stats["latest_trade_date"] = max(stats["latest_trade_date"], t_date)
+                    for cid, pair in parsed.items():
+                        updates.setdefault(cid, {})[t_date] = pair
+                    off_chg_cnt = sum(1 for v in parsed.values() if v[2] is not None)
+                    print(f"  [cme-ftp] daily_volume.xlsx -> trade_date={t_date}, contracts={len(parsed)}, official_chg={off_chg_cnt}")
+            except Exception as exc:
+                stats["files_failed"] += 1
+                stats["errors"].append(f"daily_volume.xlsx parse: {exc}")
+                print(f"  [cme-warn] Failed parsing daily_volume.xlsx: {exc}", file=sys.stderr)
+        elif latest_status != "missing":
+            stats["files_failed"] += 1
+            stats["errors"].append(f"daily_volume.xlsx: {latest_status}")
+            print(f"  [cme-warn] daily_volume.xlsx -> {latest_status}", file=sys.stderr)
     finally:
         client.close()
 
