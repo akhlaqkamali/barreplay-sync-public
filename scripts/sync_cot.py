@@ -48,6 +48,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -69,7 +70,7 @@ except ImportError:
 CFTC_ANNUAL_ZIP_URL = "https://www.cftc.gov/files/dea/history/deacot{year}.zip"
 CFTC_WEEKLY_TXT_URL = "https://www.cftc.gov/dea/newcot/deafut.txt"
 CFTC_SOCRATA_URL = "https://publicreporting.cftc.gov/resource/6dca-aqww.json"
-EXCEL_TEMPLATE_VERSION = 2  # Bump whenever Excel layout/styling changes to trigger auto-rebuild
+EXCEL_TEMPLATE_VERSION = 3  # Bump whenever Excel layout/styling changes (v3: cached <v> values + twice-weekly calendar windows)
 
 # 37 Active Instruments (All 34 from COT.xlsm + 3 CME Crypto Futures: BTC, ETH, SOL)
 INSTRUMENTS: List[Dict[str, Any]] = [
@@ -602,12 +603,67 @@ def merge_cot_history(
     return sorted_rows, changed
 
 
-def _stoch_pct(series: List[float], idx: int, window: int) -> Optional[float]:
+def _parse_iso_date_safe(s: Any) -> Optional[datetime.date]:
+    try:
+        return datetime.date.fromisoformat(str(s or "").strip()[:10])
+    except Exception:
+        return None
+
+
+def _start_idx_for_days_asc(dates_asc: List[Optional[datetime.date]], idx: int, days_back: int, fallback_rows: int) -> int:
     """
-    Exact COT.xlsm Min-Max stochastic oscillator over `window` weeks ending at `idx` (ascending order).
-    Matches Excel: =(X3 - MIN(X3:X{3+window-1})) / (MAX(X3:X{3+window-1}) - MIN(X3:X{3+window-1})) * 100
+    Calendar-day window start index (ascending order).
+    Preserves true 52W (364d), 26W (182d), 3Y (1095d), and 5Y (1825d) lookbacks
+    across CFTC's transition from weekly to twice-weekly (Mon/Wed) releases.
     """
-    start = max(0, idx - window + 1)
+    cur_d = dates_asc[idx] if 0 <= idx < len(dates_asc) else None
+    if cur_d is None:
+        return max(0, idx - fallback_rows + 1)
+    cutoff = cur_d - datetime.timedelta(days=days_back)
+    start = idx
+    while start > 0:
+        prev_d = dates_asc[start - 1]
+        if prev_d is not None and prev_d < cutoff:
+            break
+        start -= 1
+    return start
+
+
+def _end_row_for_days_desc(dates_desc: List[Optional[datetime.date]], offset: int, days_back: int, fallback_rows: int) -> int:
+    """
+    Calendar-day window end row (1-based Excel row, descending order where offset 0 = Row 3).
+    """
+    n = len(dates_desc)
+    max_row = 2 + n
+    cur_d = dates_desc[offset] if 0 <= offset < n else None
+    if cur_d is None:
+        return min(max_row, 3 + offset + fallback_rows - 1)
+    cutoff = cur_d - datetime.timedelta(days=days_back)
+    end_off = offset
+    while end_off + 1 < n:
+        nxt_d = dates_desc[end_off + 1]
+        if nxt_d is not None and nxt_d < cutoff:
+            break
+        end_off += 1
+    return 3 + end_off
+
+
+def _stoch_pct(
+    series: List[float],
+    idx: int,
+    window: int,
+    dates_asc: Optional[List[Optional[datetime.date]]] = None,
+    days_back: int = 0,
+) -> Optional[float]:
+    """
+    Min-Max stochastic oscillator ending at `idx` (ascending order).
+    Uses exact calendar-day lookback when `dates_asc` and `days_back` are provided so
+    52W/26W/3Y/5Y remain accurate under CFTC's twice-weekly release schedule.
+    """
+    if dates_asc is not None and days_back > 0:
+        start = _start_idx_for_days_asc(dates_asc, idx, days_back, window)
+    else:
+        start = max(0, idx - window + 1)
     seg = series[start:idx + 1]
     if len(seg) < 2:
         return None
@@ -716,16 +772,22 @@ def compute_instrument_analytics(rows_asc: List[List[Any]]) -> Dict[str, Any]:
     direction_pct = round((sp_chg / oi_chg) * 100.0, 1) if oi_chg != 0 else 0.0
     direction_bias = "Non-Directional" if direction_pct > 50.0 else "Directional"
 
-    cot_rsi_52w = _stoch_pct([float(x) for x in diff_arr], idx, 52)
-    cot_rsi_26w = _stoch_pct([float(x) for x in diff_arr], idx, 26)
-    cot_idx_nc = _stoch_pct([float(x) for x in net_nc], idx, 52)
-    cot_idx_comm = _stoch_pct([float(x) for x in net_comm], idx, 52)
-    wilco_3y_nc = _stoch_pct(net_nc_wilco, idx, 156)
-    wilco_3y_comm = _stoch_pct(net_comm_wilco, idx, 156)
-    wilco_5y_nc = _stoch_pct(net_nc_wilco, idx, 260)
-    wilco_5y_comm = _stoch_pct(net_comm_wilco, idx, 260)
-    nc_chg_rsi_52w = _stoch_pct([float(x) for x in nc_chg_arr], idx, 52)
-    nc_chg_rsi_prev = _stoch_pct([float(x) for x in nc_chg_arr], idx - 1, 52) if idx >= 2 else None
+    dates_asc = [_parse_iso_date_safe(r[0]) for r in rows_asc]
+    diff_f = [float(x) for x in diff_arr]
+    nc_f = [float(x) for x in net_nc]
+    comm_f = [float(x) for x in net_comm]
+    nc_chg_f = [float(x) for x in nc_chg_arr]
+
+    cot_rsi_52w = _stoch_pct(diff_f, idx, 52, dates_asc, 364)
+    cot_rsi_26w = _stoch_pct(diff_f, idx, 26, dates_asc, 182)
+    cot_idx_nc = _stoch_pct(nc_f, idx, 52, dates_asc, 364)
+    cot_idx_comm = _stoch_pct(comm_f, idx, 52, dates_asc, 364)
+    wilco_3y_nc = _stoch_pct(net_nc_wilco, idx, 156, dates_asc, 1095)
+    wilco_3y_comm = _stoch_pct(net_comm_wilco, idx, 156, dates_asc, 1095)
+    wilco_5y_nc = _stoch_pct(net_nc_wilco, idx, 260, dates_asc, 1825)
+    wilco_5y_comm = _stoch_pct(net_comm_wilco, idx, 260, dates_asc, 1825)
+    nc_chg_rsi_52w = _stoch_pct(nc_chg_f, idx, 52, dates_asc, 364)
+    nc_chg_rsi_prev = _stoch_pct(nc_chg_f, idx - 1, 52, dates_asc, 364) if idx >= 2 else None
     nc_chg_rsi_delta = round(nc_chg_rsi_52w - nc_chg_rsi_prev, 2) if (nc_chg_rsi_52w is not None and nc_chg_rsi_prev is not None) else 0.0
 
     # Institutional sentiment summary & weekly net flip flag
@@ -807,9 +869,9 @@ def compute_instrument_analytics(rows_asc: List[List[Any]]) -> Dict[str, Any]:
     # Build compact derived series for interactive chart history (all weeks)
     series: List[List[Any]] = []
     for i, r in enumerate(rows_asc):
-        c52 = _stoch_pct([float(x) for x in diff_arr], i, 52)
-        ci_nc = _stoch_pct([float(x) for x in net_nc], i, 52)
-        w3_nc = _stoch_pct(net_nc_wilco, i, 156)
+        c52 = _stoch_pct(diff_f, i, 52, dates_asc, 364)
+        ci_nc = _stoch_pct(nc_f, i, 52, dates_asc, 364)
+        w3_nc = _stoch_pct(net_nc_wilco, i, 156, dates_asc, 1095)
         series.append([
             r[0],
             int(r[1]),
@@ -923,6 +985,121 @@ def _fmt_dd_mmm_yyyy(dt_iso: Any) -> str:
     return s or "-"
 
 
+def _excel_date_serial(dt_iso: Any) -> Optional[int]:
+    d = _parse_iso_date_safe(dt_iso)
+    if d is None:
+        return None
+    return (d - datetime.date(1899, 12, 30)).days
+
+
+def _stoch_frac_desc(arr: List[float], start_idx: int, end_idx: int) -> float:
+    """Exact Excel IFERROR((val - MIN)/(MAX - MIN), 0.5) returned as 0.0..1.0 fraction."""
+    seg = arr[start_idx:end_idx + 1]
+    if len(seg) < 2:
+        return 0.5
+    lo = min(seg)
+    hi = max(seg)
+    if hi <= lo:
+        return 0.5
+    return (arr[start_idx] - lo) / (hi - lo)
+
+
+def _sig_label_from_frac(frac: float, fallback_lbl: str) -> str:
+    if frac >= 0.9999:
+        return "Top"
+    if 0.9 < frac < 0.9999:
+        return "Near Top"
+    if 0.0001 < frac < 0.1:
+        return "Near Bottom"
+    if frac <= 0.0001:
+        return "Bottom"
+    return fallback_lbl
+
+
+def _inject_cached_formula_values_xlsx(
+    xlsx_bytes: bytes,
+    cached_by_sheet: Dict[str, Dict[str, Any]],
+) -> bytes:
+    """
+    Fast pure-Python OOXML post-processor: injects cached <v> values into formula cells
+    while keeping every live <f> formula, style, color, width, and border 100% untouched.
+    Eliminates blank cells in Microsoft Excel Protected View (no LibreOffice needed).
+    """
+    ns_main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    ns_rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    ET.register_namespace("", ns_main)
+    ET.register_namespace("r", ns_rel)
+
+    in_buf = io.BytesIO(xlsx_bytes)
+    out_buf = io.BytesIO()
+
+    with zipfile.ZipFile(in_buf, "r") as zin:
+        # Map worksheet name -> zip member path via workbook.xml + workbook.xml.rels
+        path_to_sheet: Dict[str, str] = {}
+        try:
+            wb_root = ET.fromstring(zin.read("xl/workbook.xml"))
+            rels_root = ET.fromstring(zin.read("xl/_rels/workbook.xml.rels"))
+            rel_map: Dict[str, str] = {}
+            for r_el in rels_root:
+                rid = r_el.attrib.get("Id", "")
+                tgt = r_el.attrib.get("Target", "").lstrip("/")
+                if rid and tgt:
+                    rel_map[rid] = tgt if tgt.startswith("xl/") else f"xl/{tgt}"
+            sheets_el = wb_root.find(f"{{{ns_main}}}sheets")
+            if sheets_el is not None:
+                for sh_el in sheets_el.findall(f"{{{ns_main}}}sheet"):
+                    sname = sh_el.attrib.get("name", "")
+                    rid = sh_el.attrib.get(f"{{{ns_rel}}}id", "")
+                    if sname and rid in rel_map:
+                        path_to_sheet[rel_map[rid]] = sname
+        except Exception as exc:
+            print(f"  [cot-cache-warn] Could not map sheet paths for <v> caching: {exc}", file=sys.stderr)
+            return xlsx_bytes
+
+        with zipfile.ZipFile(out_buf, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                raw = zin.read(item.filename)
+                sheet_name = path_to_sheet.get(item.filename)
+                val_map = cached_by_sheet.get(sheet_name) if sheet_name else None
+                if val_map:
+                    try:
+                        root = ET.fromstring(raw)
+                        sd = root.find(f"{{{ns_main}}}sheetData")
+                        if sd is not None:
+                            for row_el in sd.findall(f"{{{ns_main}}}row"):
+                                for c_el in row_el.findall(f"{{{ns_main}}}c"):
+                                    ref = c_el.attrib.get("r", "")
+                                    if ref not in val_map:
+                                        continue
+                                    f_el = c_el.find(f"{{{ns_main}}}f")
+                                    if f_el is None:
+                                        continue
+                                    val = val_map[ref]
+                                    if val is None:
+                                        continue
+                                    v_el = c_el.find(f"{{{ns_main}}}v")
+                                    if v_el is None:
+                                        v_el = ET.SubElement(c_el, f"{{{ns_main}}}v")
+                                    if isinstance(val, bool):
+                                        c_el.attrib["t"] = "b"
+                                        v_el.text = "1" if val else "0"
+                                    elif isinstance(val, (int, float)):
+                                        c_el.attrib.pop("t", None)
+                                        if isinstance(val, float):
+                                            v_el.text = f"{val:.10g}"
+                                        else:
+                                            v_el.text = str(val)
+                                    else:
+                                        c_el.attrib["t"] = "str"
+                                        v_el.text = str(val)
+                        raw = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+                    except Exception as exc:
+                        print(f"  [cot-cache-warn] Failed caching <v> on {sheet_name}: {exc}", file=sys.stderr)
+                zout.writestr(item, raw)
+
+    return out_buf.getvalue()
+
+
 def _col_letter_to_num(col: str) -> int:
     n = 0
     for ch in col.upper():
@@ -993,7 +1170,7 @@ def build_cot_master_excel_bytes(
 
     ws_main.merge_cells("A2:V2")
     ws_main["A2"] = (
-        f"Report Date (As of Tuesday): {_fmt_dd_mmm_yyyy(latest_payload.get('report_date'))}   |   "
+        f"Report Date (CFTC Twice-Weekly As Of): {_fmt_dd_mmm_yyyy(latest_payload.get('report_date'))}   |   "
         f"Instruments: {len(INSTRUMENTS)} (34 Classic + BTC/ETH/SOL)   |   Auto-Synced UTC: {latest_payload.get('updated_at')}"
     )
     ws_main["A2"].font = font_sub
@@ -1095,9 +1272,14 @@ def build_cot_master_excel_bytes(
         "Wilco 5Y NC", "Wilco 5Y Com",
     ]
 
+    cached_by_sheet: Dict[str, Dict[str, Any]] = {"Main": {}}
+    row3_cache_by_id: Dict[str, Dict[str, Any]] = {}
+
     for meta in INSTRUMENTS:
         iid = meta["id"]
         sh_name = meta["sheet"][:31]
+        sh_cache: Dict[str, Any] = {}
+        cached_by_sheet[sh_name] = sh_cache
         ws = wb.create_sheet(title=sh_name)
         ws.views.sheetView[0].showGridLines = True
 
@@ -1133,10 +1315,81 @@ def build_cot_master_excel_bytes(
             ws.column_dimensions[get_column_letter(ci)].width = 14 if ci == 1 else 12.5
         ws.row_dimensions[2].height = 24
 
-        # Write rows descending (newest week on Row 3, exact COT.xlsm convention!)
+        # Write rows descending (newest release on Row 3, exact COT.xlsm convention!)
         rows_desc = list(reversed(histories.get(iid, [])))
         total_r = len(rows_desc)
         max_row = 2 + total_r
+        dates_desc = [_parse_iso_date_safe(r[0]) for r in rows_desc]
+
+        # Pre-compute descending numeric arrays for 100% exact cached <v> values (zero Protected View blanks)
+        j_desc: List[float] = []
+        k_desc: List[float] = []
+        l_desc: List[float] = []
+        m_desc: List[float] = []
+        n_desc: List[float] = []
+        q_desc: List[float] = []
+        r_desc: List[float] = []
+        y_desc: List[float] = []
+        ab_desc: List[float] = []
+        ae_desc: List[float] = []
+        af_desc: List[int] = []
+        ag_desc: List[int] = []
+        w_desc: List[int] = []
+        x_desc: List[int] = []
+        z_desc: List[int] = []
+        aa_desc: List[int] = []
+        ac_desc: List[int] = []
+        ad_desc: List[int] = []
+        ah_desc: List[str] = []
+
+        for idx_d, r in enumerate(rows_desc):
+            b_v = int(r[1])
+            c_v, d_v, e_v = int(r[2]), int(r[3]), int(r[4])
+            f_v, g_v = int(r[5]), int(r[6])
+            h_v, i_v = int(r[7]), int(r[8])
+            j_v = c_v - d_v
+            l_v = f_v - g_v
+            q_v = h_v - i_v
+            j_desc.append(float(j_v))
+            k_desc.append((j_v / b_v) if b_v > 0 else 0.0)
+            l_desc.append(float(l_v))
+            m_desc.append((l_v / b_v) if b_v > 0 else 0.0)
+            n_desc.append(float(j_v - l_v))
+            q_desc.append(float(q_v))
+            r_desc.append((q_v / b_v) if b_v > 0 else 0.0)
+
+            if idx_d + 1 < total_r:
+                nr = rows_desc[idx_d + 1]
+                wv = c_v - int(nr[2])
+                xv = d_v - int(nr[3])
+                yv = wv - xv
+                zv = f_v - int(nr[5])
+                aav = g_v - int(nr[6])
+                abv = zv - aav
+                acv = h_v - int(nr[7])
+                adv = i_v - int(nr[8])
+                aev = acv - adv
+                afv = b_v - int(nr[1])
+                agv = e_v - int(nr[4])
+                dir_ratio = ((agv * 100.0) / afv) if afv != 0 else 0.0
+                ahv = "Non-Directional" if dir_ratio > 50.0 else "Directional"
+            else:
+                wv = xv = yv = zv = aav = abv = acv = adv = aev = afv = agv = 0
+                ahv = "Directional"
+
+            w_desc.append(wv); x_desc.append(xv); y_desc.append(float(yv))
+            z_desc.append(zv); aa_desc.append(aav); ab_desc.append(float(abv))
+            ac_desc.append(acv); ad_desc.append(adv); ae_desc.append(float(aev))
+            af_desc.append(afv); ag_desc.append(agv); ah_desc.append(ahv)
+
+        e52_rows = [_end_row_for_days_desc(dates_desc, idx_d, 364, 52) for idx_d in range(total_r)]
+        e26_rows = [_end_row_for_days_desc(dates_desc, idx_d, 182, 26) for idx_d in range(total_r)]
+        e156_rows = [_end_row_for_days_desc(dates_desc, idx_d, 1095, 156) for idx_d in range(total_r)]
+        e260_rows = [_end_row_for_days_desc(dates_desc, idx_d, 1825, 260) for idx_d in range(total_r)]
+
+        ai_desc = [_stoch_frac_desc(y_desc, idx_d, e52_rows[idx_d] - 3) for idx_d in range(total_r)]
+        ak_desc = [_stoch_frac_desc(ab_desc, idx_d, e52_rows[idx_d] - 3) for idx_d in range(total_r)]
+        am_desc = [_stoch_frac_desc(ae_desc, idx_d, e52_rows[idx_d] - 3) for idx_d in range(total_r)]
 
         for offset, r in enumerate(rows_desc):
             rn = 3 + offset
@@ -1148,27 +1401,54 @@ def build_cot_master_excel_bytes(
                 c_cell = ws.cell(row=rn, column=c_idx + 1, value=int(r[c_idx]))
                 c_cell.number_format = "#,##0"
 
+            e52 = e52_rows[offset]
+            e26 = e26_rows[offset]
+            e156 = e156_rows[offset]
+            e260 = e260_rows[offset]
+
+            o_v = _stoch_frac_desc(n_desc, offset, e52 - 3)
+            p_v = _stoch_frac_desc(n_desc, offset, e26 - 3)
+            s_v = _stoch_frac_desc(j_desc, offset, e52 - 3)
+            t_v = _stoch_frac_desc(l_desc, offset, e52 - 3)
+            u_v = _stoch_frac_desc(k_desc, offset, e156 - 3)
+            v_v = _stoch_frac_desc(m_desc, offset, e156 - 3)
+            ao_v = _stoch_frac_desc(k_desc, offset, e260 - 3)
+            ap_v = _stoch_frac_desc(m_desc, offset, e260 - 3)
+            ai_v = ai_desc[offset]
+            aj_v = (ai_desc[offset] - ai_desc[offset + 1]) if (offset + 1 < total_r) else 0.0
+            ak_v = ak_desc[offset]
+            al_v = (ak_desc[offset] - ak_desc[offset + 1]) if (offset + 1 < total_r) else 0.0
+            am_v = am_desc[offset]
+            an_v = (am_desc[offset] - am_desc[offset + 1]) if (offset + 1 < total_r) else 0.0
+
             # Derived live Excel formulas matching COT.xlsm column-for-column
             ws.cell(row=rn, column=10, value=f"=C{rn}-D{rn}").number_format = "+#,##0;-#,##0;0"
             ws.cell(row=rn, column=11, value=f"=IF(B{rn}>0,J{rn}/B{rn},0)").number_format = "0.0%"
             ws.cell(row=rn, column=12, value=f"=F{rn}-G{rn}").number_format = "+#,##0;-#,##0;0"
             ws.cell(row=rn, column=13, value=f"=IF(B{rn}>0,L{rn}/B{rn},0)").number_format = "0.0%"
             ws.cell(row=rn, column=14, value=f"=J{rn}-L{rn}").number_format = "+#,##0;-#,##0;0"
-
-            e52 = min(max_row, rn + 51)
-            e26 = min(max_row, rn + 25)
-            e156 = min(max_row, rn + 155)
-            e260 = min(max_row, rn + 259)
-
             ws.cell(row=rn, column=15, value=f"=IFERROR((N{rn}-MIN(N{rn}:N{e52}))/(MAX(N{rn}:N{e52})-MIN(N{rn}:N{e52})),0.5)").number_format = "0.0%"
             ws.cell(row=rn, column=16, value=f"=IFERROR((N{rn}-MIN(N{rn}:N{e26}))/(MAX(N{rn}:N{e26})-MIN(N{rn}:N{e26})),0.5)").number_format = "0.0%"
             ws.cell(row=rn, column=17, value=f"=H{rn}-I{rn}").number_format = "+#,##0;-#,##0;0"
             ws.cell(row=rn, column=18, value=f"=IF(B{rn}>0,Q{rn}/B{rn},0)").number_format = "0.0%"
-
             ws.cell(row=rn, column=19, value=f"=IFERROR((J{rn}-MIN(J{rn}:J{e52}))/(MAX(J{rn}:J{e52})-MIN(J{rn}:J{e52})),0.5)").number_format = "0.0%"
             ws.cell(row=rn, column=20, value=f"=IFERROR((L{rn}-MIN(L{rn}:L{e52}))/(MAX(L{rn}:L{e52})-MIN(L{rn}:L{e52})),0.5)").number_format = "0.0%"
             ws.cell(row=rn, column=21, value=f"=IFERROR((K{rn}-MIN(K{rn}:K{e156}))/(MAX(K{rn}:K{e156})-MIN(K{rn}:K{e156})),0.5)").number_format = "0.0%"
             ws.cell(row=rn, column=22, value=f"=IFERROR((M{rn}-MIN(M{rn}:M{e156}))/(MAX(M{rn}:M{e156})-MIN(M{rn}:M{e156})),0.5)").number_format = "0.0%"
+
+            sh_cache[f"J{rn}"] = int(j_desc[offset])
+            sh_cache[f"K{rn}"] = k_desc[offset]
+            sh_cache[f"L{rn}"] = int(l_desc[offset])
+            sh_cache[f"M{rn}"] = m_desc[offset]
+            sh_cache[f"N{rn}"] = int(n_desc[offset])
+            sh_cache[f"O{rn}"] = o_v
+            sh_cache[f"P{rn}"] = p_v
+            sh_cache[f"Q{rn}"] = int(q_desc[offset])
+            sh_cache[f"R{rn}"] = r_desc[offset]
+            sh_cache[f"S{rn}"] = s_v
+            sh_cache[f"T{rn}"] = t_v
+            sh_cache[f"U{rn}"] = u_v
+            sh_cache[f"V{rn}"] = v_v
 
             if rn < max_row:
                 nxt = rn + 1
@@ -1184,6 +1464,18 @@ def build_cot_master_excel_bytes(
                 ws.cell(row=rn, column=32, value=f"=B{rn}-B{nxt}").number_format = "+#,##0;-#,##0;0"
                 ws.cell(row=rn, column=33, value=f"=E{rn}-E{nxt}").number_format = "+#,##0;-#,##0;0"
                 ws.cell(row=rn, column=34, value=f'=IF(IFERROR((AG{rn}*100)/AF{rn},0)>50,"Non-Directional","Directional")')
+                sh_cache[f"W{rn}"] = w_desc[offset]
+                sh_cache[f"X{rn}"] = x_desc[offset]
+                sh_cache[f"Y{rn}"] = int(y_desc[offset])
+                sh_cache[f"Z{rn}"] = z_desc[offset]
+                sh_cache[f"AA{rn}"] = aa_desc[offset]
+                sh_cache[f"AB{rn}"] = int(ab_desc[offset])
+                sh_cache[f"AC{rn}"] = ac_desc[offset]
+                sh_cache[f"AD{rn}"] = ad_desc[offset]
+                sh_cache[f"AE{rn}"] = int(ae_desc[offset])
+                sh_cache[f"AF{rn}"] = af_desc[offset]
+                sh_cache[f"AG{rn}"] = ag_desc[offset]
+                sh_cache[f"AH{rn}"] = ah_desc[offset]
             else:
                 for ci in range(23, 34):
                     ws.cell(row=rn, column=ci, value=0).number_format = "+#,##0;-#,##0;0"
@@ -1197,6 +1489,31 @@ def build_cot_master_excel_bytes(
             ws.cell(row=rn, column=40, value=(f"=AM{rn}-AM{rn+1}" if rn < max_row else 0)).number_format = "+0.0%;-0.0%;0.0%"
             ws.cell(row=rn, column=41, value=f"=IFERROR((K{rn}-MIN(K{rn}:K{e260}))/(MAX(K{rn}:K{e260})-MIN(K{rn}:K{e260})),0.5)").number_format = "0.0%"
             ws.cell(row=rn, column=42, value=f"=IFERROR((M{rn}-MIN(M{rn}:M{e260}))/(MAX(M{rn}:M{e260})-MIN(M{rn}:M{e260})),0.5)").number_format = "0.0%"
+
+            sh_cache[f"AI{rn}"] = ai_v
+            if rn < max_row:
+                sh_cache[f"AJ{rn}"] = aj_v
+                sh_cache[f"AL{rn}"] = al_v
+                sh_cache[f"AN{rn}"] = an_v
+            sh_cache[f"AK{rn}"] = ak_v
+            sh_cache[f"AM{rn}"] = am_v
+            sh_cache[f"AO{rn}"] = ao_v
+            sh_cache[f"AP{rn}"] = ap_v
+
+            if offset == 0:
+                c_tot_r3 = int(r[2]) + int(r[3])
+                row3_cache_by_id[iid] = {
+                    "date_serial": _excel_date_serial(r[0]),
+                    "C3": int(r[2]), "D3": int(r[3]), "J3": int(j_desc[0]),
+                    "AG3": ag_desc[0], "Y3": int(y_desc[0]),
+                    "long_pct": (int(r[2]) / c_tot_r3) if c_tot_r3 > 0 else 0.5,
+                    "short_pct": (int(r[3]) / c_tot_r3) if c_tot_r3 > 0 else 0.5,
+                    "AB3": int(ab_desc[0]), "AE3": int(ae_desc[0]),
+                    "AH3": ah_desc[0],
+                    "dir_pct": ((ag_desc[0] / af_desc[0]) * 100.0) if af_desc[0] != 0 else 0.0,
+                    "O3": o_v, "P3": p_v, "S3": s_v, "T3": t_v,
+                    "U3": u_v, "V3": v_v, "AO3": ao_v, "AP3": ap_v, "AI3": ai_v,
+                }
 
             # Center-align every data cell across columns A..AP on instrument tabs
             align_center = Alignment(horizontal="center", vertical="center")
@@ -1345,6 +1662,32 @@ def build_cot_master_excel_bytes(
                 else:
                     cell.font = font_reg
 
+            if has_rows and item["id"] in row3_cache_by_id:
+                r3 = row3_cache_by_id[item["id"]]
+                mc = cached_by_sheet["Main"]
+                if r3.get("date_serial") is not None:
+                    mc[f"B{r_idx}"] = r3["date_serial"]
+                mc[f"C{r_idx}"] = r3["C3"]
+                mc[f"D{r_idx}"] = r3["D3"]
+                mc[f"E{r_idx}"] = r3["J3"]
+                mc[f"F{r_idx}"] = r3["AG3"]
+                mc[f"G{r_idx}"] = r3["Y3"]
+                mc[f"H{r_idx}"] = r3["long_pct"]
+                mc[f"I{r_idx}"] = r3["short_pct"]
+                mc[f"J{r_idx}"] = r3["AB3"]
+                mc[f"K{r_idx}"] = r3["AE3"]
+                mc[f"L{r_idx}"] = r3["AH3"]
+                mc[f"M{r_idx}"] = r3["dir_pct"]
+                mc[f"N{r_idx}"] = _sig_label_from_frac(r3["O3"], short_lbl)
+                mc[f"O{r_idx}"] = _sig_label_from_frac(r3["P3"], short_lbl)
+                mc[f"P{r_idx}"] = _sig_label_from_frac(r3["S3"], short_lbl)
+                mc[f"Q{r_idx}"] = _sig_label_from_frac(r3["T3"], short_lbl)
+                mc[f"R{r_idx}"] = _sig_label_from_frac(r3["U3"], short_lbl)
+                mc[f"S{r_idx}"] = _sig_label_from_frac(r3["V3"], short_lbl)
+                mc[f"T{r_idx}"] = _sig_label_from_frac(r3["AO3"], short_lbl)
+                mc[f"U{r_idx}"] = _sig_label_from_frac(r3["AP3"], short_lbl)
+                mc[f"V{r_idx}"] = _sig_label_from_frac(r3["AI3"], short_lbl)
+
             ws_main.row_dimensions[r_idx].height = 19
             r_idx += 1
 
@@ -1352,7 +1695,7 @@ def build_cot_master_excel_bytes(
 
     buf = io.BytesIO()
     wb.save(buf)
-    return buf.getvalue()
+    return _inject_cached_formula_values_xlsx(buf.getvalue(), cached_by_sheet)
 
 
 def append_step_summary(status_payload: Dict[str, Any], latest_payload: Dict[str, Any]) -> None:
@@ -1365,7 +1708,7 @@ def append_step_summary(status_payload: Dict[str, Any], latest_payload: Dict[str
             f.write(f"- **Updated UTC:** `{status_payload['updated_at']}`\n")
             f.write(f"- **Mode:** `{status_payload['mode']}` | **Report Date:** `{status_payload['report_date'] or '-'}`\n")
             f.write(f"- **Instruments Updated:** `{status_payload['instruments_updated']}/{len(INSTRUMENTS)}` | **Excel Rebuilt:** `{status_payload['excel_uploaded']}`\n\n")
-            f.write("| Instrument | Cat | Report Date | Net N-Comm | Weekly Chg | Long % | Short % | COT RSI 52W | Wilco 3Y |\n")
+            f.write("| Instrument | Cat | Report Date | Net N-Comm | Net Chg | Long % | Short % | COT RSI 52W | Wilco 3Y |\n")
             f.write("|---|---|---|---:|---:|---:|---:|---:|---:|\n")
             for c in latest_payload.get("instruments", []):
                 r52 = f"{c['cot_rsi_52w']:.1f}%" if c.get("cot_rsi_52w") is not None else "-"
