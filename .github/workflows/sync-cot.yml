@@ -2,16 +2,17 @@ name: Sync BarReplay COT Report (CFTC Legacy Futures-Only -> R2)
 
 on:
   schedule:
-    # Friday 20:00 UTC (catches 3:30 PM EDT release + 30m buffer)
-    - cron: '0 20 * * 5'
-    # Friday 21:00 UTC (catches 3:30 PM EST release + any CFTC publish delay)
-    - cron: '0 21 * * 5'
-    # Monday 22:00 UTC (catches Friday U.S. holiday releases shifted to Monday 3:30 PM ET)
-    - cron: '0 22 * * 1'
+    # Twice-Weekly CFTC Releases (Wed = Mon positions, Fri = Wed positions; 3:30 PM ET)
+    # 20:00 UTC catches 3:30 PM EDT (19:30 UTC) + 30m buffer
+    - cron: '0 20 * * 3,5'
+    # 21:00 UTC catches 3:30 PM EST (20:30 UTC) + 30m buffer / CFTC publish delay
+    - cron: '0 21 * * 3,5'
+    # Monday 21:00 UTC catches U.S. federal holiday releases shifted to Monday 3:30 PM ET
+    - cron: '0 21 * * 1'
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Sync mode: weekly (current+prior year + Friday deafut.txt; auto-backfills if R2 empty) or backfill (multi-year)'
+        description: 'Sync mode: weekly (latest twice-weekly deafut.txt + current/prior year; auto-backfills if R2 empty) or backfill (multi-year)'
         required: false
         default: 'weekly'
         type: choice
@@ -27,7 +28,7 @@ on:
         required: false
         default: ''
       skip_excel:
-        description: 'Skip rebuilding COT_Report_Master.xlsx? (0 = Rebuild .xlsx, 1 = JSON only)'
+        description: 'Skip rebuilding COT_Report_Master.xlsx? (0 = Rebuild .xlsx with cached values, 1 = JSON only)'
         required: false
         default: '0'
         type: choice
