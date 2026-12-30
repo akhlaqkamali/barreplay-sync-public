@@ -70,7 +70,7 @@ ICE_DXY_URL = "https://www.ice.com/products/194/US-Dollar-Index-Futures/data"
 DXY_MIN_DATE = (os.environ.get("OI_DXY_MIN_DATE") or "2026-12-01").strip()
 # Max calendar-day gap allowed when computing fallback OI delta (prevents multi-month gap spikes)
 MAX_FALLBACK_DELTA_GAP_DAYS = 14
-EXCEL_TEMPLATE_VERSION = 2  # Bump whenever Excel layout/styling changes to trigger auto-rebuild
+EXCEL_TEMPLATE_VERSION = 3  # Bump whenever Excel layout/styling changes (v3: compact E:F 30D table + chart at G1)
 
 # 25 Active Contracts (1 ICE + 24 CME Futures)
 # Matches migrate_oi_excel.py IDs & metadata exactly.
@@ -1737,24 +1737,26 @@ def build_master_excel_bytes(
             c_oi.alignment = align_center
             c_chg.alignment = align_center
 
-        # Add clean 30-day chronological helper range in F:G + native LineChart
+        # Add clean 30-day chronological helper range in E:F (no blank spacer col) + native LineChart anchored at G1
         chart_rows = rows[-30:]
         if len(chart_rows) >= 2:
-            c_fd = ws.cell(row=1, column=6, value="Chart Date")
+            c_fd = ws.cell(row=1, column=5, value="Chart Date")
             c_fd.font = font_hdr
             c_fd.fill = top_fill
             c_fd.alignment = Alignment(horizontal="center", vertical="center")
-            c_fo = ws.cell(row=1, column=7, value="Open Interest (30D)")
+            c_fd.border = border_hdr
+            c_fo = ws.cell(row=1, column=6, value="Open Interest (30D)")
             c_fo.font = font_hdr
             c_fo.fill = sub_fill
             c_fo.alignment = Alignment(horizontal="center", vertical="center")
-            ws.column_dimensions["F"].width = 14
-            ws.column_dimensions["G"].width = 20
+            c_fo.border = border_hdr
+            ws.column_dimensions["E"].width = 14
+            ws.column_dimensions["F"].width = 20
             for c_i, cr in enumerate(chart_rows, start=2):
-                cd = ws.cell(row=c_i, column=6, value=_iso_to_excel_date(cr[0]))
+                cd = ws.cell(row=c_i, column=5, value=_iso_to_excel_date(cr[0]))
                 cd.number_format = "dd-mmm-yyyy"
                 cd.alignment = align_center
-                coi = ws.cell(row=c_i, column=7, value=int(cr[2]))
+                coi = ws.cell(row=c_i, column=6, value=int(cr[2]))
                 coi.number_format = "#,##0"
                 coi.alignment = align_center
 
@@ -1764,13 +1766,13 @@ def build_master_excel_bytes(
             chart.y_axis.title = "Open Interest"
             chart.x_axis.title = "Date"
             chart.legend = None
-            data_ref = Reference(ws, min_col=7, min_row=1, max_row=1 + len(chart_rows))
-            cats_ref = Reference(ws, min_col=6, min_row=2, max_row=1 + len(chart_rows))
+            data_ref = Reference(ws, min_col=6, min_row=1, max_row=1 + len(chart_rows))
+            cats_ref = Reference(ws, min_col=5, min_row=2, max_row=1 + len(chart_rows))
             chart.add_data(data_ref, titles_from_data=True)
             chart.set_categories(cats_ref)
-            chart.width = 20
-            chart.height = 10
-            ws.add_chart(chart, "I2")
+            chart.width = 19
+            chart.height = 11.5
+            ws.add_chart(chart, "G1")
 
         ws.freeze_panes = "A2"
 
