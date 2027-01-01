@@ -35,6 +35,7 @@ Environment Variables:
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import datetime
 import ftplib
 import io
@@ -111,6 +112,7 @@ CONTRACTS: List[Dict[str, Any]] = [
 CME_CODE_TO_ID: Dict[str, str] = {
     c["code"].upper(): c["id"] for c in CONTRACTS if c["exchange"] == "CME"
 }
+CONTRACT_BY_ID: Dict[str, Dict[str, Any]] = {c["id"]: c for c in CONTRACTS}
 
 # Active CME clearing codes mapped directly via CME_CODE_TO_ID
 
@@ -352,8 +354,8 @@ def parse_cme_daily_volume_xlsx(
             if not cols:
                 continue
 
-            # Rows 1-10: detect Trade Date & accumulate multi-row CME column headers dynamically
-            if r_num <= 10:
+            # Rows 1-15: detect Trade Date & accumulate multi-row CME column headers dynamically
+            if r_num <= 15:
                 for val in cols.values():
                     if "trade date" in val.lower():
                         parsed_dt = _parse_trade_date_str(val)
@@ -763,12 +765,18 @@ def _extract_pdf_text_tokens_stdlib(pdf_bytes: bytes) -> List[str]:
     try:
         from pypdf import PdfReader  # type: ignore
         reader = PdfReader(io.BytesIO(pdf_bytes))
+        pypdf_chunks: List[str] = []
+        found_dx = False
         for idx, pg in enumerate(reader.pages):
             txt = pg.extract_text() or ""
-            if idx < 3 or "Totals for DX" in txt or "DX-US DOLLAR INDEX" in txt or "US DOLLAR INDEX FUTURES" in txt:
-                chunks.append(txt)
-        if chunks:
-            return chunks
+            txt_u = txt.upper()
+            is_dx_page = ("TOTALS FOR DX" in txt_u) or ("US DOLLAR INDEX" in txt_u)
+            if is_dx_page:
+                found_dx = True
+            if idx < 3 or is_dx_page:
+                pypdf_chunks.append(txt)
+        if found_dx and pypdf_chunks:
+            return pypdf_chunks
     except Exception:
         pass
 
@@ -1832,13 +1840,23 @@ def main() -> int:
         f"start={args.start_date or '-'}, end={args.end_date or 'today'}, api={api_base}"
     )
 
-    # 1. Load existing histories from R2 via Worker (merge-safe baseline preservation)
-    histories: Dict[str, List[List[Any]]] = {}
+    # 1. Load existing histories from R2 via Worker in parallel (merge-safe baseline preservation)
+    histories: Dict[str, List[List[Any]]] = {meta["id"]: [] for meta in CONTRACTS}
     pre_modified_ids: set = set()
+
+    def _dl_one(contract_id: str) -> Tuple[str, List[List[Any]]]:
+        existing_obj = worker_download_json(api_base, sync_secret, contract_id)
+        return contract_id, (list(existing_obj.get("rows", [])) if isinstance(existing_obj, dict) else [])
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futs = [pool.submit(_dl_one, m["id"]) for m in CONTRACTS]
+        for fut in as_completed(futs):
+            cid, loaded_rows = fut.result()
+            histories[cid] = loaded_rows
+
     for meta in CONTRACTS:
         cid = meta["id"]
-        existing_obj = worker_download_json(api_base, sync_secret, cid)
-        rows = list(existing_obj.get("rows", [])) if isinstance(existing_obj, dict) else []
+        rows = histories[cid]
         # Clean continuous DXY history starting from DXY_MIN_DATE (drops legacy 2024 Excel gap rows)
         if cid == "DXY" and DXY_MIN_DATE and rows:
             cleaned = [r for r in rows if isinstance(r, list) and len(r) >= 4 and str(r[0]).strip() >= DXY_MIN_DATE]
@@ -1965,14 +1983,14 @@ def main() -> int:
             (out_p / "Open_Interest_Master.xlsx").write_bytes(xlsx_bytes)
         print(f"[OI Sync] Wrote local export -> {out_p.resolve()}")
 
-    # 7. Upload modified histories, latest.json, Open_Interest_Master.xlsx & sync_status.json to R2
+    # 7. Upload modified histories, latest.json, Open_Interest_Master.xlsx & sync_status.json to R2 (parallel history uploads)
     excel_uploaded = False
     if not args.dry_run:
-        for cid in modified_ids:
-            meta = next(m for m in CONTRACTS if m["id"] == cid)
+        def _ul_one(contract_id: str) -> None:
+            meta = CONTRACT_BY_ID[contract_id]
             hist_payload = {
                 "version": 1,
-                "id": cid,
+                "id": contract_id,
                 "name": meta["name"],
                 "category": meta["category"],
                 "exchange": meta["exchange"],
@@ -1980,10 +1998,16 @@ def main() -> int:
                 "chart_symbol": meta["chart_symbol"],
                 "updated_at": now_iso,
                 "columns": ["date", "volume", "oi", "oi_change"],
-                "rows": histories[cid],
+                "rows": histories[contract_id],
             }
             raw_hist = json.dumps(hist_payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-            worker_upload_bytes(api_base, sync_secret, f"oi/history/{cid}.json", raw_hist, "application/json")
+            worker_upload_bytes(api_base, sync_secret, f"oi/history/{contract_id}.json", raw_hist, "application/json")
+
+        if modified_ids:
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                futs = [pool.submit(_ul_one, cid) for cid in modified_ids]
+                for fut in as_completed(futs):
+                    fut.result()
 
         raw_latest = json.dumps(latest_payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         worker_upload_bytes(api_base, sync_secret, "oi/latest.json", raw_latest, "application/json")
