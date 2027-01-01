@@ -2,9 +2,9 @@ name: Sync BarReplay Open Interest (CME FTP + ICE DXY -> R2)
 
 on:
   schedule:
-    # Early CME + ICE DXY Open Interest (Mon-Fri 15:45 UTC / 10:45-11:45 AM NY)
-    - cron: '45 15 * * 1-5'
-    # Confirmed Final CME + ICE DXY Open Interest (Mon-Fri 18:15 UTC / 1:15-2:15 PM NY)
+    # Final CME + ICE DXY Open Interest (Mon-Fri 16:15 UTC / 10:15 AM CST / 11:15 AM CDT — right after 10:00 AM CT CME Final)
+    - cron: '15 16 * * 1-5'
+    # Confirmed Final & Clearing Adjustments Sweep (Mon-Fri 18:15 UTC / 12:15 PM CST / 1:15 PM CDT)
     - cron: '15 18 * * 1-5'
     # End-of-Day Preliminary Refresh (Mon-Fri 22:45 UTC, offset from R2 22:15 & News 22:30)
     - cron: '45 22 * * 1-5'
@@ -23,7 +23,7 @@ on:
         required: false
         default: '7'
       start_date:
-        description: 'Backfill start date YYYY-MM-DD (e.g. 2026-01-24; used when mode=backfill)'
+        description: 'Backfill start date YYYY-MM-DD (e.g. 2027-01-01; used when mode=backfill)'
         required: false
         default: ''
       end_date:
@@ -31,7 +31,7 @@ on:
         required: false
         default: ''
       skip_ice:
-        description: 'Skip ICE DXY Playwright fetch? (0 = Include ICE DXY, 1 = CME only)'
+        description: 'Skip ICE DXY Playwright & Report 114 fetch? (0 = Include ICE DXY, 1 = CME only)'
         required: false
         default: '0'
         type: choice
@@ -94,10 +94,10 @@ jobs:
         if: ${{ github.event.inputs.skip_excel != '1' }}
         run: python -m pip install --quiet --disable-pip-version-check --no-cache-dir openpyxl
 
-      - name: Install Playwright & Chromium (for ICE DXY)
+      - name: Install Playwright, Chromium & pypdf (for ICE DXY & Report 114 PDF)
         if: ${{ github.event.inputs.skip_ice != '1' }}
         run: |
-          python -m pip install --quiet --disable-pip-version-check --no-cache-dir playwright
+          python -m pip install --quiet --disable-pip-version-check --no-cache-dir playwright pypdf
           python -m playwright install --with-deps chromium
 
       - name: Run Open Interest Sync (CME FTP + ICE DXY -> R2 oi/)
