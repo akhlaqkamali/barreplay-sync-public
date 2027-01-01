@@ -3,16 +3,18 @@ name: Sync BarReplay COT Report (CFTC Legacy Futures-Only -> R2)
 on:
   schedule:
     # Twice-Weekly CFTC Releases (Wed = Mon positions, Fri = Wed positions; 3:30 PM ET)
-    # 20:00 UTC catches 3:30 PM EDT (19:30 UTC) + 30m buffer
+    # 20:00 UTC catches 3:30 PM EDT (19:30 UTC) + 30m buffer (Mar-Nov)
     - cron: '0 20 * * 3,5'
-    # 21:00 UTC catches 3:30 PM EST (20:30 UTC) + 30m buffer / CFTC publish delay
+    # 21:00 UTC catches 3:30 PM EST (20:30 UTC) + 30m buffer (Nov-Mar) & EDT retries
     - cron: '0 21 * * 3,5'
-    # Monday 21:00 UTC catches U.S. federal holiday releases shifted to Monday 3:30 PM ET
+    # Monday 21:00 UTC catches 2027 U.S. holiday-shifted releases (Jan 4, Jun 21, Nov 15, Nov 29, Dec 27)
     - cron: '0 21 * * 1'
+    # Late safety sweep (22:30 UTC Mon/Wed/Fri) catches delayed CFTC deafut.txt or Socrata publishes
+    - cron: '30 22 * * 1,3,5'
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Sync mode: weekly (latest twice-weekly deafut.txt + current/prior year; auto-backfills if R2 empty) or backfill (multi-year)'
+        description: 'Sync mode: weekly (latest twice-weekly deafut.txt + Socrata fallback + current/prior year) or backfill (multi-year)'
         required: false
         default: 'weekly'
         type: choice
