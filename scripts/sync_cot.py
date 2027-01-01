@@ -37,6 +37,7 @@ Environment Variables:
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 import datetime
 import io
@@ -70,7 +71,7 @@ except ImportError:
 CFTC_ANNUAL_ZIP_URL = "https://www.cftc.gov/files/dea/history/deacot{year}.zip"
 CFTC_WEEKLY_TXT_URL = "https://www.cftc.gov/dea/newcot/deafut.txt"
 CFTC_SOCRATA_URL = "https://publicreporting.cftc.gov/resource/6dca-aqww.json"
-EXCEL_TEMPLATE_VERSION = 3  # Bump whenever Excel layout/styling changes (v3: cached <v> values + twice-weekly calendar windows)
+EXCEL_TEMPLATE_VERSION = 4  # Bump whenever Excel layout/styling changes (v4: twice-weekly header parity + cached <v> values)
 
 # 37 Active Instruments (All 34 from COT.xlsm + 3 CME Crypto Futures: BTC, ETH, SOL)
 INSTRUMENTS: List[Dict[str, Any]] = [
@@ -542,26 +543,40 @@ def fetch_cftc_updates(
             stats["sources_failed"].append(f"deacot{yr}: {exc}")
             print(f"  [cftc-warn] deacot{yr}.zip failed: {exc}", file=sys.stderr)
 
-    # Always pull latest weekly Friday release `deafut.txt` (updated right at 15:30 ET Friday)
+    # Always pull latest CFTC release `deafut.txt` (twice-weekly Wed/Fri 15:30 ET)
+    deafut_ok = False
     try:
         raw_txt = _http_get_bytes(CFTC_WEEKLY_TXT_URL, timeout=45).decode("utf-8", errors="replace")
         chunk = parse_cftc_csv_text(raw_txt, has_header=False)
-        n = absorb(chunk, "deafut_weekly")
-        print(f"  [cftc-weekly] deafut.txt -> {n:,} rows")
+        n = absorb(chunk, "deafut_latest")
+        deafut_ok = n > 0
+        print(f"  [cftc-latest] deafut.txt -> {n:,} rows")
     except Exception as exc:
         stats["sources_failed"].append(f"deafut.txt: {exc}")
         print(f"  [cftc-warn] deafut.txt failed: {exc}", file=sys.stderr)
 
-    # If zip + weekly failed or yielded nothing, fall back to Socrata Open Data API
+    # Trigger CFTC Socrata Open Data API fallback if:
+    #  (a) zip + deafut yielded 0 rows, OR
+    #  (b) deafut.txt failed/empty, OR
+    #  (c) latest parsed report date is > 4 days old (catches Socrata publishing ahead of deafut.txt or Jan rollover)
     total_parsed = sum(len(v) for v in merged.values())
-    if total_parsed == 0:
-        fallback_start = f"{target_years[0]}-01-01"
+    latest_dt_obj = _parse_iso_date_safe(stats.get("latest_report_date"))
+    today_utc = datetime.datetime.now(datetime.timezone.utc).date()
+    is_stale_latest = (latest_dt_obj is None) or ((today_utc - latest_dt_obj).days > 4)
+
+    if total_parsed == 0 or (not deafut_ok) or is_stale_latest:
+        if total_parsed == 0:
+            fallback_start = f"{target_years[0]}-01-01"
+            reason = "no rows from zip/deafut"
+        else:
+            fallback_start = (today_utc - datetime.timedelta(days=45)).isoformat()
+            reason = "deafut.txt failed" if not deafut_ok else f"latest={stats.get('latest_report_date') or '-'} >4d old"
         try:
-            print(f"  [cftc-socrata] Falling back to CFTC Socrata API since {fallback_start}...")
+            print(f"  [cftc-socrata] Checking CFTC Socrata API since {fallback_start} ({reason})...")
             chunk = fetch_cftc_socrata(fallback_start)
             n = absorb(chunk, "socrata_6dca_aqww")
             total_parsed = sum(len(v) for v in merged.values())
-            print(f"  [cftc-socrata] Parsed {n:,} rows")
+            print(f"  [cftc-socrata] Parsed {n:,} rows (latest={stats['latest_report_date'] or '-'})")
         except Exception as exc:
             stats["sources_failed"].append(f"socrata: {exc}")
             print(f"  [cftc-warn] Socrata fallback failed: {exc}", file=sys.stderr)
@@ -1182,7 +1197,7 @@ def build_cot_master_excel_bytes(
     main_groups = [
         ("A", "B", "Instrument"),
         ("C", "F", "Non-Comm Key Data"),
-        ("G", "K", "Weekly Net Change & Split"),
+        ("G", "K", "Net Change & Split"),
         ("L", "M", "Direction"),
         ("N", "O", "COT RSI"),
         ("P", "Q", "COT Index (52W)"),
@@ -1745,17 +1760,19 @@ def main() -> int:
     now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     print(f"[BarReplay COT Sync] mode={args.mode}, instruments={len(INSTRUMENTS)}, api={api_base}")
 
-    # 1. Load existing histories from R2 via Worker (merge-safe)
-    histories: Dict[str, List[List[Any]]] = {}
+    # 1. Load existing histories from R2 via Worker in parallel (merge-safe)
+    histories: Dict[str, List[List[Any]]] = {meta["id"]: [] for meta in INSTRUMENTS}
     if not args.dry_run:
-        for meta in INSTRUMENTS:
-            iid = meta["id"]
-            existing = worker_download_json(api_base, sync_secret, iid)
-            histories[iid] = list(existing.get("rows", [])) if isinstance(existing, dict) else []
-        print(f"[COT Sync] Loaded R2 baseline: {sum(len(v) for v in histories.values()):,} weekly rows across {len(INSTRUMENTS)} instruments")
-    else:
-        for meta in INSTRUMENTS:
-            histories[meta["id"]] = []
+        def _dl_one(inst_id: str) -> Tuple[str, List[List[Any]]]:
+            existing = worker_download_json(api_base, sync_secret, inst_id)
+            return inst_id, (list(existing.get("rows", [])) if isinstance(existing, dict) else [])
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futs = [pool.submit(_dl_one, m["id"]) for m in INSTRUMENTS]
+            for fut in as_completed(futs):
+                iid, rows_loaded = fut.result()
+                histories[iid] = rows_loaded
+        print(f"[COT Sync] Loaded R2 baseline: {sum(len(v) for v in histories.values()):,} release rows across {len(INSTRUMENTS)} instruments")
 
     # 2. Fetch CFTC updates (auto-upgrade to backfill if R2 baseline is empty!)
     effective_mode = args.mode
@@ -1834,14 +1851,14 @@ def main() -> int:
             (out_p / "COT_Report_Master.xlsx").write_bytes(xlsx_bytes)
         print(f"[COT Sync] Wrote local export -> {out_p.resolve()}")
 
-    # 6. Upload to Cloudflare R2 via Worker /api/cot/upload
+    # 6. Upload to Cloudflare R2 via Worker /api/cot/upload (parallel history uploads)
     excel_uploaded = False
     if not args.dry_run:
-        for iid in modified_ids:
-            meta = INSTRUMENT_BY_ID[iid]
+        def _ul_one(inst_id: str) -> None:
+            meta = INSTRUMENT_BY_ID[inst_id]
             hist_payload = {
                 "version": 1,
-                "id": iid,
+                "id": inst_id,
                 "name": meta["name"],
                 "short": meta["short"],
                 "category": meta["category"],
@@ -1850,12 +1867,18 @@ def main() -> int:
                 "chart_symbol": meta["chart_symbol"],
                 "updated_at": now_iso,
                 "columns": RAW_COLUMNS,
-                "rows": histories[iid],
+                "rows": histories[inst_id],
                 "series_columns": ["date", "oi", "net_nc", "net_comm", "net_small", "net_nc_chg", "cot_rsi_52w", "cot_index_nc", "wilco_3y_nc"],
-                "series": series_by_id.get(iid, []),
+                "series": series_by_id.get(inst_id, []),
             }
             raw_hist = json.dumps(hist_payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-            worker_upload_bytes(api_base, sync_secret, f"cot/history/{iid}.json", raw_hist, "application/json")
+            worker_upload_bytes(api_base, sync_secret, f"cot/history/{inst_id}.json", raw_hist, "application/json")
+
+        if modified_ids:
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                futs = [pool.submit(_ul_one, iid) for iid in modified_ids]
+                for fut in as_completed(futs):
+                    fut.result()
 
         raw_latest = json.dumps(latest_payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         worker_upload_bytes(api_base, sync_secret, "cot/latest.json", raw_latest, "application/json")
